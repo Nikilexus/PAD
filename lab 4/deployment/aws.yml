@@ -1,0 +1,626 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: PAD Lab 3 warehouse and reverse proxy on EC2 or ECS Fargate, with RDS PostgreSQL.
+
+Parameters:
+  Compute:
+    Type: String
+    AllowedValues: [vm, fargate]
+    Default: vm
+  ClientCidr:
+    Type: String
+    Description: IPv4 CIDR allowed to access the lab proxy, for example your public IP with /32.
+  GitHubRepository:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+|[a-zA-Z0-9_.-]+@[0-9]+/[a-zA-Z0-9_.-]+@[0-9]+'
+    Description: GitHub repository identity in its OIDC subject, with numeric IDs for immutable subjects.
+  DeploymentBranch:
+    Type: String
+    Default: main
+  CreateGitHubProvider:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Set to false if this AWS account already trusts token.actions.githubusercontent.com.
+  AmazonLinuxAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  PostgresVersion:
+    Type: String
+    Default: '16.16'
+
+Conditions:
+  IsVm: !Equals [!Ref Compute, vm]
+  IsFargate: !Equals [!Ref Compute, fargate]
+  AddGitHubProvider: !Equals [!Ref CreateGitHubProvider, 'true']
+
+Resources:
+  LabVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref LabVpc
+      InternetGatewayId: !Ref Gateway
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref LabVpc
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Gateway
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.42.0.0/24
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Condition: IsFargate
+    Properties:
+      VpcId: !Ref LabVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.42.1.0/24
+  PublicARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      SubnetId: !Ref PublicA
+  PublicBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: IsFargate
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      SubnetId: !Ref PublicB
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.42.10.0/24
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref LabVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.42.11.0/24
+
+  ApplicationSecurity:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Inbound traffic to the lab proxy only.
+      VpcId: !Ref LabVpc
+      SecurityGroupIngress:
+        - !If
+          - IsVm
+          - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: !Ref ClientCidr}
+          - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref LoadBalancerSecurity}
+  DatabaseSecurity:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL access from the application only.
+      VpcId: !Ref LabVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ApplicationSecurity
+  DatabaseSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for the warehouse database.
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+  WarehouseDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: !Ref PostgresVersion
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: warehouse
+      MasterUsername: pad
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DatabaseSubnets
+      VPCSecurityGroups: [!Ref DatabaseSecurity]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 1
+      MultiAZ: false
+  ProxySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Shared proxy-to-warehouse token.
+      GenerateSecretString:
+        ExcludePunctuation: true
+        PasswordLength: 48
+
+  ReleaseBucket:
+    Type: AWS::S3::Bucket
+    Condition: IsVm
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  VmRole:
+    Type: AWS::IAM::Role
+    Condition: IsVm
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ReadReleaseAndRuntimeSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${ReleaseBucket.Arn}/releases/*
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref ProxySecret, !GetAtt WarehouseDatabase.MasterUserSecret.SecretArn]
+  VmProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: IsVm
+    Properties:
+      Roles: [!Ref VmRole]
+  Vm:
+    Type: AWS::EC2::Instance
+    Condition: IsVm
+    DependsOn: [InternetRoute, PublicARoute]
+    Properties:
+      ImageId: !Ref AmazonLinuxAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref VmProfile
+      MetadataOptions:
+        HttpTokens: required
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: '0'
+          GroupSet: [!Ref ApplicationSecurity]
+          SubnetId: !Ref PublicA
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            DeleteOnTermination: true
+            Encrypted: true
+            VolumeType: gp3
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y python3.12 python3.12-pip jq tar gzip
+          useradd --system --no-create-home pad
+          install -d /opt/pad/releases /etc/pad
+          curl --fail --silent --show-error --retry 5 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem -o /etc/pad/rds-ca.pem
+          cat >/etc/pad/runtime <<'EOF'
+          AWS_DEFAULT_REGION=${AWS::Region}
+          PGHOST=${WarehouseDatabase.Endpoint.Address}
+          PGPORT=${WarehouseDatabase.Endpoint.Port}
+          PGDATABASE=warehouse
+          PGUSER=pad
+          PGSSLMODE=verify-full
+          PGSSLROOTCERT=/etc/pad/rds-ca.pem
+          PAD_DATABASE_SECRET=${WarehouseDatabase.MasterUserSecret.SecretArn}
+          PAD_PROXY_SECRET=${ProxySecret}
+          EOF
+          cat >/usr/local/bin/pad-start <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          secret() { aws secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text; }
+          PAD_PROXY_TOKEN=$(secret "$PAD_PROXY_SECRET")
+          export PAD_PROXY_TOKEN
+          case "$1" in
+            proxy)
+              set -- proxy --host 0.0.0.0 --port 8080 --backend http://127.0.0.1:9001 --backend http://127.0.0.1:9002 --upstream-timeout 7
+              ;;
+            dw1|dw2)
+              PGPASSWORD=$(secret "$PAD_DATABASE_SECRET" | jq -er .password)
+              export PGPASSWORD
+              port=9001
+              if [[ "$1" == dw2 ]]; then port=9002; fi
+              set -- warehouse --postgres --behind-proxy --host 127.0.0.1 --port "$port" --name "$1"
+              ;;
+            *) exit 2 ;;
+          esac
+          exec /opt/pad/current/.venv/bin/python -m src.web_proxy "$@"
+          EOF
+          chmod 0755 /usr/local/bin/pad-start
+          cat >/etc/systemd/system/pad@.service <<'EOF'
+          [Unit]
+          Description=PAD Lab 3 %i
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=pad
+          WorkingDirectory=/opt/pad/current
+          EnvironmentFile=/etc/pad/runtime
+          Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+          ExecStart=/usr/local/bin/pad-start %i
+          Restart=on-failure
+          RestartSec=5
+          NoNewPrivileges=true
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable pad@dw1 pad@dw2 pad@proxy
+  VmAddress:
+    Type: AWS::EC2::EIP
+    Condition: IsVm
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref Vm
+  DeployDocument:
+    Type: AWS::SSM::Document
+    Condition: IsVm
+    Properties:
+      DocumentType: Command
+      Content:
+        schemaVersion: '2.2'
+        description: Install a PAD release and roll back if one of the services fails its health check.
+        parameters:
+          Release:
+            type: String
+            allowedPattern: '^[0-9a-f]{40}-[0-9]+-[0-9]+$'
+        mainSteps:
+          - action: aws:runShellScript
+            name: InstallRelease
+            inputs:
+              timeoutSeconds: '840'
+              runCommand:
+                - !Sub |
+                    #!/bin/bash
+                    set -euo pipefail
+                    cloud-init status --wait
+                    exec 9>/opt/pad/deploy.lock
+                    flock -w 60 9
+                    root=/opt/pad
+                    release="$root/releases/{{ Release }}"
+                    previous=$(readlink "$root/current" || :)
+                    if [[ "$previous" != "$release" ]]; then
+                      install -d "$release"
+                      bundle=$(mktemp)
+                      trap 'rm -f "$bundle"' EXIT
+                      aws s3 cp 's3://${ReleaseBucket}/releases/{{ Release }}.tar.gz' "$bundle"
+                      tar -xzf "$bundle" -C "$release"
+                      python3.12 -m venv "$release/.venv"
+                      "$release/.venv/bin/pip" install -r "$release/deployment/requirements.txt"
+                      ln -sfn "$release" "$root/current.next"
+                      mv -Tf "$root/current.next" "$root/current"
+                    fi
+
+                    set -- pad@dw1 pad@dw2 pad@proxy
+                    if systemctl restart "$@"; then
+                      for attempt in {1..25}; do
+                        first=$(curl -fsS -m 5 -D - -o /dev/null http://127.0.0.1:8080/health || :)
+                        second=$(curl -fsS -m 5 -D - -o /dev/null http://127.0.0.1:8080/health || :)
+                        if printf '%s\n' "$first" "$second" | grep -qi '^X-Warehouse: dw1' &&
+                           printf '%s\n' "$first" "$second" | grep -qi '^X-Warehouse: dw2'; then
+                          echo 'Proxy and both warehouses are healthy'
+                          exit 0
+                        fi
+                        sleep 2
+                      done
+                    fi
+                    journalctl -u pad@dw1 -u pad@dw2 -u pad@proxy -n 35 --no-pager >&2
+                    if [[ -n "$previous" && "$previous" != "$release" ]]; then
+                      ln -sfn "$previous" "$root/current.next"
+                      mv -Tf "$root/current.next" "$root/current"
+                      systemctl restart "$@"
+                    elif [[ -z "$previous" ]]; then
+                      systemctl stop "$@"
+                      rm -f "$root/current"
+                    fi
+                    exit 1
+
+  ContainerRepo:
+    Type: AWS::ECR::Repository
+    Condition: IsFargate
+    Properties:
+      EmptyOnDelete: true
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: {ScanOnPush: true}
+  ContainerCluster:
+    Type: AWS::ECS::Cluster
+    Condition: IsFargate
+  ContainerLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: IsFargate
+    Properties:
+      RetentionInDays: 14
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: IsFargate
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadRuntimeSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref ProxySecret, !GetAtt WarehouseDatabase.MasterUserSecret.SecretArn]
+
+  LoadBalancerSecurity:
+    Type: AWS::EC2::SecurityGroup
+    Condition: IsFargate
+    Properties:
+      GroupDescription: CIDR-restricted HTTP access to the Fargate load balancer.
+      VpcId: !Ref LabVpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref ClientCidr}
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: IsFargate
+    DependsOn: [InternetRoute, PublicARoute, PublicBRoute]
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref PublicA, !Ref PublicB]
+      SecurityGroups: [!Ref LoadBalancerSecurity]
+  ProxyTarget:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: IsFargate
+    Properties:
+      VpcId: !Ref LabVpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /health
+      HealthyThresholdCount: 2
+      HealthCheckIntervalSeconds: 15
+      Matcher: {HttpCode: '200'}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '15'}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: IsFargate
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref ProxyTarget}
+
+  ContainerTask:
+    Type: AWS::ECS::TaskDefinition
+    Condition: IsFargate
+    Properties:
+      Family: !Sub ${AWS::StackName}-pad
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: dw1
+          Image: !Sub ${ContainerRepo.RepositoryUri}:bootstrap
+          Essential: true
+          Command: [warehouse, --postgres, --behind-proxy, --port, '9001', --name, dw1]
+          Environment:
+            - {Name: PGHOST, Value: !GetAtt WarehouseDatabase.Endpoint.Address}
+            - {Name: PGPORT, Value: !GetAtt WarehouseDatabase.Endpoint.Port}
+            - {Name: PGDATABASE, Value: warehouse}
+            - {Name: PGUSER, Value: pad}
+            - {Name: PGSSLMODE, Value: verify-full}
+            - {Name: PGSSLROOTCERT, Value: /etc/rds-ca.pem}
+          Secrets:
+            - {Name: PAD_PROXY_TOKEN, ValueFrom: !Ref ProxySecret}
+            - {Name: PGPASSWORD, ValueFrom: !Sub '${WarehouseDatabase.MasterUserSecret.SecretArn}:password::'}
+          HealthCheck:
+            Command: [CMD, python, check_health.py, '9001', protected]
+            Interval: 15
+            Retries: 3
+            Timeout: 5
+            StartPeriod: 45
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: pad
+        - Name: dw2
+          Image: !Sub ${ContainerRepo.RepositoryUri}:bootstrap
+          Essential: true
+          Command: [warehouse, --postgres, --behind-proxy, --port, '9002', --name, dw2]
+          Environment:
+            - {Name: PGHOST, Value: !GetAtt WarehouseDatabase.Endpoint.Address}
+            - {Name: PGPORT, Value: !GetAtt WarehouseDatabase.Endpoint.Port}
+            - {Name: PGDATABASE, Value: warehouse}
+            - {Name: PGUSER, Value: pad}
+            - {Name: PGSSLMODE, Value: verify-full}
+            - {Name: PGSSLROOTCERT, Value: /etc/rds-ca.pem}
+          Secrets:
+            - {Name: PAD_PROXY_TOKEN, ValueFrom: !Ref ProxySecret}
+            - {Name: PGPASSWORD, ValueFrom: !Sub '${WarehouseDatabase.MasterUserSecret.SecretArn}:password::'}
+          HealthCheck:
+            Command: [CMD, python, check_health.py, '9002', protected]
+            Interval: 15
+            Retries: 3
+            Timeout: 5
+            StartPeriod: 45
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: pad
+        - Name: proxy
+          Image: !Sub ${ContainerRepo.RepositoryUri}:bootstrap
+          Essential: true
+          Command: [proxy, --host, 0.0.0.0, --port, '8080', --backend, 'http://127.0.0.1:9001', --backend, 'http://127.0.0.1:9002', --upstream-timeout, '7']
+          DependsOn:
+            - {ContainerName: dw1, Condition: HEALTHY}
+            - {ContainerName: dw2, Condition: HEALTHY}
+          PortMappings:
+            - {ContainerPort: 8080, Protocol: tcp}
+          Secrets:
+            - {Name: PAD_PROXY_TOKEN, ValueFrom: !Ref ProxySecret}
+          HealthCheck:
+            Command: [CMD, python, check_health.py, '8080']
+            Interval: 15
+            Retries: 3
+            Timeout: 5
+            StartPeriod: 45
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: pad
+  ContainerService:
+    Type: AWS::ECS::Service
+    Condition: IsFargate
+    DependsOn: Listener
+    Properties:
+      Cluster: !Ref ContainerCluster
+      TaskDefinition: !Ref ContainerTask
+      DesiredCount: 0
+      LaunchType: FARGATE
+      PlatformVersion: '1.4.0'
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      HealthCheckGracePeriodSeconds: 60
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups: [!Ref ApplicationSecurity]
+          Subnets: [!Ref PublicA, !Ref PublicB]
+      LoadBalancers:
+        - {TargetGroupArn: !Ref ProxyTarget, ContainerName: proxy, ContainerPort: 8080}
+
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: AddGitHubProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - AddGitHubProvider
+                - !Ref GitHubProvider
+                - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepository}:ref:refs/heads/${DeploymentBranch}
+      Policies:
+        - PolicyName: DeployLab
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+              - !If
+                - IsVm
+                - Effect: Allow
+                  Action: s3:PutObject
+                  Resource: !Sub ${ReleaseBucket.Arn}/releases/*
+                - Effect: Allow
+                  Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage, ecr:DescribeImages]
+                  Resource: !GetAtt ContainerRepo.Arn
+              - !If
+                - IsVm
+                - Effect: Allow
+                  Action: ssm:SendCommand
+                  Resource:
+                    - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${DeployDocument}
+                    - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Vm}
+                - Effect: Allow
+                  Action: [ecs:DescribeServices, ecs:UpdateService]
+                  Resource: !Ref ContainerService
+              - !If
+                - IsVm
+                - Effect: Allow
+                  Action: ssm:GetCommandInvocation
+                  Resource: '*'
+                - Effect: Allow
+                  Action: [ecr:GetAuthorizationToken, ecs:DescribeTaskDefinition, ecs:RegisterTaskDefinition]
+                  Resource: '*'
+              - !If
+                - IsFargate
+                - Effect: Allow
+                  Action: iam:PassRole
+                  Resource: !GetAtt ExecutionRole.Arn
+                  Condition:
+                    StringEquals:
+                      iam:PassedToService: ecs-tasks.amazonaws.com
+                - !Ref AWS::NoValue
+
+Outputs:
+  Compute:
+    Value: !Ref Compute
+  Endpoint:
+    Value: !If [IsVm, !Sub 'http://${VmAddress}:8080', !Sub 'http://${LoadBalancer.DNSName}']
+  DeploymentRoleArn:
+    Value: !GetAtt GitHubDeployRole.Arn
+  ReleaseBucket:
+    Condition: IsVm
+    Value: !Ref ReleaseBucket
+  InstanceId:
+    Condition: IsVm
+    Value: !Ref Vm
+  DeployDocument:
+    Condition: IsVm
+    Value: !Ref DeployDocument
+  RepositoryUri:
+    Condition: IsFargate
+    Value: !GetAtt ContainerRepo.RepositoryUri
+  ClusterName:
+    Condition: IsFargate
+    Value: !Ref ContainerCluster
+  ServiceName:
+    Condition: IsFargate
+    Value: !GetAtt ContainerService.Name
+  TaskTemplateArn:
+    Condition: IsFargate
+    Value: !Ref ContainerTask

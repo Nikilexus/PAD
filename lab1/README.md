@@ -35,9 +35,13 @@ Five publishers send order events to a broker. Ten subscribers receive the event
 The integration service acts as a broker/adapter and supports:
 
 - message id, timestamp, correlation id and schema version
-- declared ordering per aggregate key
+- FIFO ordering per named consumer across its live subscriptions
 - ACK/NACK
-- retry with attempt counter
+- retry with attempt counter and capped exponential backoff
+- SQLite backup of pending deliveries, retry state, sequence numbers and DLQ; recovery at restart
+- background delivery jobs; publishers wait for durable acceptance, independently of receiver ACKs
+- thread-safe broker state and FIFO delivery per consumer across its live subscriptions
+- disconnected receiver removal and a configurable TCP ACK deadline (default 1 second)
 - idempotent consumers
 - dead-letter queue after repeated failure
 - correlated structured logs
@@ -104,8 +108,39 @@ exact participants disconnect, or 30-50% of the selected receivers disconnect ra
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
+## Persistence and Delivery Jobs
+
+Version: **1.1.0**, Git tag: **v1.1.0**.
+
+`Broker()` saves its queue to `data/broker.sqlite3` using SQLite transactions and
+`synchronous=FULL`. The local, TCP, UDP and RPC demos use separate files under `data/`.
+The socket demo also accepts `--store PATH`. Keep this file to recover after restarting;
+use one broker process per database file. No database service or extra Python package is needed.
+Tests explicitly use `:memory:` or temporary database files.
+
+Publishing commits one delivery per currently subscribed receiver before returning `published`.
+Four background workers started by each transport server drain the queue. Receiver code and network
+ACK waits run outside the broker lock; a slow receiver does not hold that lock. Deliveries to the
+same named consumer are serialized in publication order, including retries. Different consumers
+can run concurrently. `dispatch_all()` remains available for the local synchronous demo;
+`wait_idle()` lets demos and tests wait for live receivers' jobs without delaying publisher responses.
+
+ACK removes that receiver's delivery from disk. NACK schedules a retry after 0.1, 0.2, ... seconds,
+capped at 5 seconds; repeated processing failures move the delivery to the persistent DLQ.
+On startup, in-flight deliveries become queued again because their ACK may have been lost.
+Receiver subscriptions are live connections and must be registered again after restart using the
+**same consumer name and event type** to recover pending deliveries. A TCP EOF or ACK timeout
+removes the live subscription and retains its unacknowledged work for reconnection. Idle TCP
+disconnects are detected as well. UDP supports graceful unsubscribe; a crashed UDP receiver is
+removed after its next missing ACK. Future messages are routed to current subscribers.
+
+When a topic has no subscribers, its messages remain stored and are assigned to the first receiver
+that subscribes to that topic. `pending_count` includes these and offline receivers' deliveries;
+`wait_idle()` ignores offline work. Call `server.stop()` and then `broker.close()` when shutting down.
+For a file backup while stopped, copy the SQLite file; do not delete `data/` if recovery is needed.
+
 ## Delivery Guarantee
 
-The broker provides **at-least-once delivery**: a message can be delivered more than once if a consumer fails before ACK. Consumers provide idempotency by storing processed message ids, so duplicates are ignored safely.
+The broker provides **at-least-once delivery**: a message can be delivered more than once if a consumer fails before ACK or if the broker restarts before recording the ACK. Consumers remember processed message ids during their lifetime to ignore duplicates. This demo's consumer idempotency records are in memory; applications requiring deduplication across consumer restarts must persist those records with their business changes.
 
 `at-most-once` would ACK before processing and risk message loss. This project chooses `at-least-once` because failed processing is retried and unresolved messages move to the DLQ.

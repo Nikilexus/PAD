@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package pad.messaging.v1;
+
+import "google/protobuf/empty.proto";
+
+service MessageBroker {
+  rpc Publish(OrderEvent) returns (OrderEvent);
+  rpc Subscribe(Subscription) returns (google.protobuf.Empty);
+  rpc Unsubscribe(Subscription) returns (google.protobuf.Empty);
+}
+
+service MessageReceiver {
+  rpc Deliver(OrderEvent) returns (DeliveryResult);
+}
+
+message OrderEvent {
+  string id = 1;
+  string timestamp = 2;
+  string correlation_id = 3;
+  uint32 schema_version = 4;
+  string aggregate_id = 5;
+  string type = 6;
+  Payload payload = 7;
+  uint32 attempts = 8;
+  uint64 delivery_sequence = 9;
+}
+
+message Payload {
+  map<string, Value> fields = 1;
+}
+
+message Values {
+  repeated Value items = 1;
+}
+
+message Value {
+  oneof kind {
+    google.protobuf.Empty null_value = 1;
+    bool bool_value = 2;
+    sint64 int_value = 3;
+    double double_value = 4;
+    string string_value = 5;
+    Payload object_value = 6;
+    Values list_value = 7;
+  }
+}
+
+message Subscription {
+  string consumer_name = 1;
+  repeated string event_types = 2;
+  string callback_host = 3;
+  uint32 callback_port = 4;
+  string registration_id = 5;
+}
+
+message DeliveryResult {
+  oneof outcome {
+    google.protobuf.Empty ack = 1;
+    string nack = 2;
+  }
+}

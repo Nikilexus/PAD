@@ -8,7 +8,8 @@ from src.integration_service.rpc_service import RpcBrokerServer, RpcSender
 
 class RpcServiceTest(unittest.TestCase):
     def test_rpc_sender_invokes_broker_remotely(self) -> None:
-        broker = Broker()
+        broker = Broker(storage_path=":memory:")
+        self.addCleanup(broker.close)
         consumer = BillingConsumer()
         broker.subscribe("order.created", consumer)
         server = RpcBrokerServer(broker)
@@ -23,6 +24,7 @@ class RpcServiceTest(unittest.TestCase):
             )
 
             published = RpcSender(server.address).publish(message)
+            self.assertTrue(broker.wait_idle())
 
             self.assertEqual(published.delivery_sequence, 1)
             self.assertEqual(consumer.processed_orders, ["ORD-RPC"])

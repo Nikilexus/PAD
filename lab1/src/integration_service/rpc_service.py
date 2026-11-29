@@ -19,7 +19,7 @@ class RpcAddress:
 
 class RpcBrokerServer:
     def __init__(self, broker: Broker | None = None, host: str = "127.0.0.1", port: int = 0) -> None:
-        self.broker = broker or Broker()
+        self.broker = broker or Broker(storage_path="data/rpc-broker.sqlite3")
         self._server = SimpleXMLRPCServer((host, port), allow_none=True, logRequests=False)
         self._server.register_function(self.publish_json, "publish_json")
         self._server.register_function(self.subscribers_json, "subscribers_json")
@@ -31,6 +31,7 @@ class RpcBrokerServer:
         return RpcAddress(host=host, port=port)
 
     def start(self) -> None:
+        self.broker.start_workers()
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
@@ -39,11 +40,11 @@ class RpcBrokerServer:
         self._server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=2)
+        self.broker.stop_workers()
 
     def publish_json(self, message_json: str) -> str:
         message = message_from_dict(json.loads(message_json))
         published = self.broker.publish(message)
-        self.broker.dispatch_all()
         return json.dumps(message_to_dict(published), separators=(",", ":"))
 
     def subscribers_json(self, event_type: str) -> str:

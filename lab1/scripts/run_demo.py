@@ -51,6 +51,7 @@ def main() -> None:
             f"correlation={entry.correlation_id} consumer={consumer} "
             f"attempt={entry.attempt}"
         )
+    broker.close()
 
 
 if __name__ == "__main__":

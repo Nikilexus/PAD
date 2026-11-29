@@ -17,7 +17,8 @@ from src.integration_service.socket_transport import (
 
 class SocketTransportTest(unittest.TestCase):
     def test_sender_broker_receiver_communicate_over_json_socket(self) -> None:
-        server = SocketBrokerServer(Broker(max_attempts=2))
+        server = SocketBrokerServer(Broker(max_attempts=2, storage_path=":memory:"))
+        self.addCleanup(server.broker.close)
         server.start()
         consumer = BillingConsumer()
         receiver = SocketReceiver(server.address, "order.created", consumer)
@@ -33,6 +34,7 @@ class SocketTransportTest(unittest.TestCase):
             )
 
             published = SocketSender(server.address).publish(message)
+            self.assertTrue(server.broker.wait_idle())
 
             self.assertEqual(published.delivery_sequence, 1)
             self.assertEqual(consumer.processed_orders, ["ORD-SOCKET"])
@@ -45,7 +47,8 @@ class SocketTransportTest(unittest.TestCase):
             server.stop()
 
     def test_invalid_json_message_returns_protocol_error_without_crashing_broker(self) -> None:
-        server = SocketBrokerServer(Broker())
+        server = SocketBrokerServer(Broker(storage_path=":memory:"))
+        self.addCleanup(server.broker.close)
         server.start()
 
         try:
@@ -60,7 +63,8 @@ class SocketTransportTest(unittest.TestCase):
             server.stop()
 
     def test_udp_sender_broker_receiver_communicate_over_json_datagrams(self) -> None:
-        server = UdpBrokerServer(Broker(max_attempts=2))
+        server = UdpBrokerServer(Broker(max_attempts=2, storage_path=":memory:"))
+        self.addCleanup(server.broker.close)
         server.start()
         consumer = BillingConsumer()
         receiver = UdpReceiver(server.address, "order.created", consumer)
@@ -76,6 +80,7 @@ class SocketTransportTest(unittest.TestCase):
             )
 
             published = UdpSender(server.address).publish(message)
+            self.assertTrue(server.broker.wait_idle())
 
             self.assertEqual(published.delivery_sequence, 1)
             self.assertEqual(consumer.processed_orders, ["ORD-UDP"])
@@ -87,8 +92,9 @@ class SocketTransportTest(unittest.TestCase):
             receiver.stop()
             server.stop()
 
-    def test_disconnected_udp_receiver_is_retried_and_moved_to_dlq(self) -> None:
-        server = UdpBrokerServer(Broker(max_attempts=2))
+    def test_gracefully_disconnected_udp_receiver_is_unsubscribed(self) -> None:
+        server = UdpBrokerServer(Broker(max_attempts=2, storage_path=":memory:"))
+        self.addCleanup(server.broker.close)
         server.start()
         consumer = BillingConsumer()
         receiver = UdpReceiver(server.address, "order.created", consumer)
@@ -104,10 +110,11 @@ class SocketTransportTest(unittest.TestCase):
             )
 
             UdpSender(server.address, timeout=10).publish(message)
+            self.assertTrue(server.broker.wait_idle())
 
-            self.assertEqual([entry.action for entry in server.broker.logs].count("NACK"), 2)
-            self.assertEqual([entry.action for entry in server.broker.logs].count("DLQ"), 1)
-            self.assertEqual(len(server.broker.dlq), 1)
+            self.assertEqual(server.broker.subscribers_for("order.created"), [])
+            self.assertEqual(server.broker.dlq, [])
+            self.assertEqual(server.broker.pending_count, 1)
         finally:
             server.stop()
 

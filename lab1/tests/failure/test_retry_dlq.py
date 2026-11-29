@@ -8,7 +8,8 @@ from src.order_service.producer import OrderProducer, PublisherDisconnectedError
 
 class RetryDlqTest(unittest.TestCase):
     def test_consumer_failure_before_ack_is_retried_then_acknowledged(self) -> None:
-        broker = Broker(max_attempts=3)
+        broker = Broker(max_attempts=3, storage_path=":memory:")
+        self.addCleanup(broker.close)
         consumer = FailingBeforeAckConsumer(fail_times=1)
         broker.subscribe("order.created", consumer)
         message = Message.new(
@@ -27,7 +28,8 @@ class RetryDlqTest(unittest.TestCase):
         self.assertEqual(broker.dlq, [])
 
     def test_consumer_failure_before_ack_moves_message_to_dlq(self) -> None:
-        broker = Broker(max_attempts=3)
+        broker = Broker(max_attempts=3, storage_path=":memory:")
+        self.addCleanup(broker.close)
         consumer = FailingBeforeAckConsumer(fail_times=10)
         broker.subscribe("order.created", consumer)
         message = Message.new(
@@ -47,7 +49,8 @@ class RetryDlqTest(unittest.TestCase):
         self.assertIn("before ACK", reason)
 
     def test_disconnected_publisher_raises_exception(self) -> None:
-        broker = Broker()
+        broker = Broker(storage_path=":memory:")
+        self.addCleanup(broker.close)
         producer = OrderProducer(broker)
         producer.disconnect()
 

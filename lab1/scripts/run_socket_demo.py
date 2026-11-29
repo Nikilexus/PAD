@@ -46,6 +46,7 @@ def main() -> None:
     parser.add_argument("--transport", choices=["tcp", "udp"])
     parser.add_argument("--disconnect-publisher", action="store_true")
     parser.add_argument("--disconnect-receiver", action="store_true")
+    parser.add_argument("--store", help="SQLite backup path (default: data/<transport>-demo.sqlite3)")
     args = parser.parse_args()
 
     interactive = args.transport is None and not args.disconnect_publisher and not args.disconnect_receiver
@@ -122,7 +123,8 @@ def main() -> None:
             else set()
         )
 
-    broker = Broker(max_attempts=2 if disconnected_consumer_names else 3)
+    broker = Broker(max_attempts=2 if disconnected_consumer_names else 3,
+                    storage_path=args.store or f"data/{args.transport}-demo.sqlite3")
     server = UdpBrokerServer(broker) if args.transport == "udp" else SocketBrokerServer(broker)
     receiver_class = UdpReceiver if args.transport == "udp" else SocketReceiver
     sender_class = UdpSender if args.transport == "udp" else SocketSender
@@ -168,6 +170,8 @@ def main() -> None:
         if not sent_publishers:
             raise ProtocolError("all selected publishers were disconnected; no messages were sent")
 
+        if not broker.wait_idle(timeout=10):
+            raise TimeoutError("delivery jobs did not finish before the demo timeout")
         print(f"{args.transport} broker: {server.address.host}:{server.address.port}")
         print(
             "publishers: "
@@ -178,6 +182,7 @@ def main() -> None:
         print(f"disconnected publishers: {disconnected_publishers}")
         disconnected_names = ", ".join(sorted(disconnected_consumer_names)) or "-"
         print(f"disconnected receivers: {disconnected_names}")
+        print(f"pending deliveries saved for reconnection: {broker.pending_count}")
         for consumer in consumers:
             processed = ", ".join(consumer.processed_orders) or "-"
             print(f"{consumer.name} processed: {processed}")
@@ -194,6 +199,7 @@ def main() -> None:
         for receiver in receivers:
             receiver.stop()
         server.stop()
+        broker.close()
 
 
 def choose(title: str, options: list[str]) -> str:

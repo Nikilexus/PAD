@@ -12,10 +12,16 @@ The lab requires observation of confirmed processing, retry and a dead-letter qu
 
 Use at-least-once delivery.
 
-The broker ACKs only after the consumer finishes processing. If processing fails before ACK, the broker retries. After `max_attempts`, the message is moved to the DLQ.
+Publisher acceptance is returned after committing deliveries to SQLite. Background jobs deliver
+to receivers and remove a delivery only after its ACK. Processing failures are retried with capped
+exponential backoff; after `max_attempts`, the delivery moves to the persistent DLQ. Disconnected
+receivers are unsubscribed and their unacknowledged deliveries stay queued for reconnection.
+On restart, in-flight deliveries are requeued and receivers resubscribe with their stable names.
 
 ## Consequences
 
-Messages can be delivered more than once, so consumers must be idempotent. This project stores processed message ids per consumer and ignores duplicates.
+Messages can be delivered more than once, so consumers must be idempotent. This project stores
+processed ids in memory per consumer instance. Durable application deduplication requires those
+ids to be committed with the business changes in persistent consumer storage.
 
 At-most-once delivery is simpler, but it can lose messages if ACK happens before processing.

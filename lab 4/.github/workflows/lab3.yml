@@ -1,0 +1,111 @@
+name: PAD Lab 3
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: warehouse
+          POSTGRES_USER: pad
+          POSTGRES_PASSWORD: ci-postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pad -d warehouse"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGDATABASE: warehouse
+      PGUSER: pad
+      PGPASSWORD: ci-postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Build and check deployment templates
+        run: |
+          python -m pip install -r requirements.txt -r deployment/requirements.txt cfn-lint
+          python -m compileall -q src deployment/check_health.py
+          cfn-lint deployment/aws.yml
+          bash -n deployment/deploy.sh
+      - name: Run the existing suite with SQLite
+        run: python -m unittest discover -s tests -p 'test_*.py'
+      - name: Run warehouse integration tests against PostgreSQL
+        env:
+          PAD_TEST_POSTGRES: '1'
+        run: python -m unittest tests.integration.test_web_proxy -v
+      - name: Build and smoke-test the container image
+        env:
+          PAD_PROXY_TOKEN: ci-proxy-token
+        run: |
+          docker build -t pad-lab3:test .
+          for port in 9001 9002; do
+            docker run -d --network host --name "pad-$port" \
+              -e PGHOST -e PGPORT -e PGDATABASE -e PGUSER -e PGPASSWORD -e PAD_PROXY_TOKEN \
+              pad-lab3:test warehouse --postgres --behind-proxy --port "$port" --name "dw-$port"
+          done
+          docker run -d --network host --name pad-proxy -e PAD_PROXY_TOKEN \
+            pad-lab3:test proxy --port 8080 --backend http://127.0.0.1:9001 --backend http://127.0.0.1:9002
+          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 http://127.0.0.1:8080/health
+          curl -fsS -D dw1.headers -o /dev/null http://127.0.0.1:8080/health
+          curl -fsS -D dw2.headers -o /dev/null http://127.0.0.1:8080/health
+          grep -qi '^X-Warehouse: dw-9001' dw1.headers dw2.headers
+          grep -qi '^X-Warehouse: dw-9002' dw1.headers dw2.headers
+      - name: Print container logs if the smoke test fails
+        if: failure()
+        run: for container in pad-9001 pad-9002 pad-proxy; do docker logs "$container" || true; done
+      - name: Export the tested image
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.PAD_AWS_ROLE_ARN != ''
+        run: docker save pad-lab3:test | gzip > pad-image.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.PAD_AWS_ROLE_ARN != ''
+        with:
+          name: pad-image
+          path: pad-image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  deploy:
+    needs: build-and-test
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.PAD_AWS_ROLE_ARN != '' && vars.PAD_STACK_NAME != '' && vars.PAD_AWS_REGION != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: pad-release-${{ vars.PAD_AWS_REGION }}-${{ vars.PAD_STACK_NAME }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: pad-image
+      - name: Load the tested image
+        run: gzip -dc pad-image.tar.gz | docker load
+      - uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          role-to-assume: ${{ vars.PAD_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.PAD_AWS_REGION }}
+      - name: Deploy and verify
+        env:
+          PAD_STACK_NAME: ${{ vars.PAD_STACK_NAME }}
+        run: bash deployment/deploy.sh "$PAD_STACK_NAME" "$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

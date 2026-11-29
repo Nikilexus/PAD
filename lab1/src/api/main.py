@@ -14,8 +14,8 @@ from src.integration_service.broker import Broker
 from src.order_service.producer import OrderProducer
 
 
-def build_app() -> tuple[list[OrderProducer], Broker]:
-    broker = Broker(max_attempts=3)
+def build_app(storage_path: str = "data/local-broker.sqlite3") -> tuple[list[OrderProducer], Broker]:
+    broker = Broker(max_attempts=3, storage_path=storage_path)
     billing = BillingConsumer()
     warehouse = WarehouseConsumer()
     notification = NotificationConsumer()

@@ -13,8 +13,12 @@ Source de reference: `Agent mesagerie.pdf`.
 | Protocol de transport selectabil | `python scripts/run_socket_demo.py` opens a terminal menu for TCP or UDP |
 | Expeditor si destinatari selectabili | The socket demo lets the user choose one publisher, `send all messages`, and exact receiver targets |
 | Caderi de conexiune controlabile | The socket demo lets the user disconnect exact participants or random 30-50% of selected receivers |
-| Cereri concurente | TCP uses `ThreadingTCPServer`; UDP dispatches datagrams to worker threads |
-| Stocare tranzienta | In-memory queue and DLQ in `src/integration_service/broker.py` |
+| Cereri concurente | TCP uses `ThreadingTCPServer`; UDP handles requests concurrently; delivery workers drain the durable queue outside the publisher request |
+| Backup si recuperare la repornire | SQLite transactions persist queued/in-flight deliveries, attempts, backoff, sequence and DLQ; startup requeues unacknowledged work |
+| Eliminarea abonatilor deconectati | TCP EOF/ACK deadline and UDP unsubscribe/missing ACK remove live subscriptions; old pending messages survive for reconnection |
+| Timeout ACK TCP | Configurable `SocketBrokerServer(ack_timeout=1.0)` bounds the entire ACK frame read |
+| Sincronizare si retry | `Condition(RLock())` protects broker state; handlers run outside it; capped exponential backoff between processing retries |
+| Versiune | `VERSION` and annotated Git tag `v1.1.0` |
 | Publisher / Subscriber | Five publishers and ten subscribers configured in `src/api/main.py` |
 | Politici de livrare | ACK, NACK, retry, max attempts and DLQ in `Broker` |
 

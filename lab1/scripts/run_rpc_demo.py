@@ -12,7 +12,7 @@ from src.integration_service.rpc_service import RpcBrokerServer, RpcSender
 
 
 def main() -> None:
-    broker = Broker(max_attempts=3)
+    broker = Broker(max_attempts=3, storage_path="data/rpc-demo.sqlite3")
     consumer = BillingConsumer()
     broker.subscribe("order.created", consumer)
     server = RpcBrokerServer(broker)
@@ -26,6 +26,8 @@ def main() -> None:
             payload={"order_id": "ORD-RPC-DEMO", "customer_id": "CUST-1", "amount": 30},
         )
         RpcSender(server.address).publish(message)
+        if not broker.wait_idle():
+            raise TimeoutError("delivery jobs did not finish")
 
         print(f"rpc broker: http://{server.address.host}:{server.address.port}")
         print(f"receiver processed: {', '.join(consumer.processed_orders)}")
@@ -38,6 +40,7 @@ def main() -> None:
             )
     finally:
         server.stop()
+        broker.close()
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.run_socket_demo import main
+from src.integration_service.broker import Broker
 
 
 class SocketDemoMenuTest(unittest.TestCase):
@@ -19,7 +20,7 @@ class SocketDemoMenuTest(unittest.TestCase):
         output = io.StringIO()
 
         with patch.object(sys, "argv", ["run_socket_demo.py"]):
-            with patch("builtins.input", lambda prompt="": next(answers)):
+            with patch("scripts.run_socket_demo.Broker", lambda **kwargs: Broker(storage_path=":memory:")), patch("builtins.input", lambda prompt="": next(answers)):
                 with patch("sys.stdout", output):
                     main()
 
