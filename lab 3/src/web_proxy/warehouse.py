@@ -2,7 +2,6 @@
 
 import hmac
 import json
-import logging
 import re
 import sqlite3
 import time
@@ -12,10 +11,9 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from .formats import decode_employee, negotiate, representation
-from .http import HTTPError, MAX_BODY, Response, encode_json
+from .http import CORRELATION_HEADER, HTTPError, MAX_BODY, Response, encode_json, log_event
 
 
-LOG = logging.getLogger(__name__)
 SQLITE_MAX_INT = 2**63 - 1
 DECIMAL = re.compile(r"[0-9]{1,19}")
 PROXY_TOKEN_HEADER = "X-Proxy-Token"
@@ -154,6 +152,8 @@ def source_name(value):
 
 
 class WarehouseController:
+    component = "warehouse"
+
     def __init__(self, store, name, proxy_token=None):
         self.store = store
         self.name = name
@@ -169,7 +169,8 @@ class WarehouseController:
         try:
             return self.dispatch(method, route, query, headers, body, media_type)
         except sqlite3.Error as error:
-            LOG.exception("Warehouse storage is unavailable")
+            log_event("warehouse.storage_error", component=self.component, warehouse=self.name,
+                      correlationId=headers[CORRELATION_HEADER], error=type(error).__name__)
             raise HTTPError(503, "Warehouse storage is unavailable") from error
 
     def dispatch(self, method, route, query, headers, body, media_type):

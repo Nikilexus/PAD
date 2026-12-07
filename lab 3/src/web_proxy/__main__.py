@@ -1,17 +1,19 @@
-"""Run a warehouse node or the Lab 2 reverse proxy."""
+"""Run a warehouse node or the Lab 3 reverse proxy."""
 
 import argparse
+import logging
 import math
 import os
 import re
 from contextlib import closing
 
-from .http import LabHTTPServer
+from .http import LabHTTPServer, log_event
 from .proxy import Backend, ProxyController
 from .warehouse import WarehouseController, WarehouseStore
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     warehouse = commands.add_parser("warehouse", help="serve the employee warehouse")
@@ -53,7 +55,7 @@ def main():
                                      cache_capacity=args.cache_capacity, upstream_timeout=args.upstream_timeout)
     with closing(LabHTTPServer((args.host, args.port), controller, single_request=args.command == "warehouse")) as server:
         host, port = server.server_address
-        print(f"{args.command} listening at http://{host}:{port}", flush=True)
+        log_event("http.listening", component=args.command, host=host, port=port)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

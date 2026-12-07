@@ -159,6 +159,27 @@ class WebProxyTests(unittest.TestCase):
         dw2.server_close()
         self.assertEqual(self.request(endpoint, "GET", "/health")[0], 503)
 
+    def test_correlation_is_forwarded_in_logs_and_is_fresh_on_cache_hits(self):
+        endpoint = self.proxy(self.warehouse("dw1", TOKEN))
+        target = "/employee?id=1"
+        self.request(endpoint, "PUT", target, body={"name": "Ana"})
+        with self.assertLogs("lab3") as captured:
+            status, headers, _ = self.request(endpoint, "GET", target,
+                                              headers={"X-Correlation-ID": "read-1"})
+        self.assertEqual((status, headers["X-Correlation-ID"], headers["X-Cache"]), (200, "read-1", "MISS"))
+        records = [json.loads(record.getMessage()) for record in captured.records]
+        self.assertEqual({record["component"] for record in records}, {"warehouse", "proxy"})
+        self.assertEqual({record["correlationId"] for record in records}, {"read-1"})
+        self.assertTrue(all(TOKEN not in record.getMessage() for record in captured.records))
+        with self.assertLogs("lab3") as captured:
+            _, headers, _ = self.request(endpoint, "GET", target)
+        self.assertEqual(headers["X-Cache"], "HIT")
+        self.assertRegex(headers["X-Correlation-ID"], r"^[a-f0-9]{32}$")
+        self.assertEqual(len(captured.records), 1)
+        status, headers, _ = self.request(endpoint, "GET", target, headers={"X-Correlation-ID": "invalid id"})
+        self.assertEqual(status, 400)
+        self.assertRegex(headers["X-Correlation-ID"], r"^[a-f0-9]{32}$")
+
     def test_parallel_edits_are_atomic_across_warehouse_nodes(self):
         endpoint = self.proxy(self.warehouse("dw1", TOKEN), self.warehouse("dw2", TOKEN))
         url = "/employee?id=1"

@@ -8,12 +8,12 @@ from dataclasses import dataclass
 from threading import Lock
 from urllib.parse import urlsplit
 
-from .http import HTTPError, Response
+from .http import CORRELATION_HEADER, HTTPError, Response, log_event
 from .warehouse import PROXY_TOKEN_HEADER
 
 
 RETRYABLE = (502, 503, 504)
-FORWARDED = ("Accept", "Content-Type", "From", "If-Modified-Since")
+FORWARDED = ("Accept", "Content-Type", "From", "If-Modified-Since", CORRELATION_HEADER)
 RESPONSE_HEADERS = ("Content-Type", "Cache-Control", "Vary", "Location", "Last-Modified", "X-Warehouse")
 MAX_UPSTREAM_BODY = 32 * 1024 * 1024
 MAX_CACHED_BODY = 256 * 1024
@@ -81,6 +81,8 @@ class ResponseCache:
 
 
 class ProxyController:
+    component = "proxy"
+
     def __init__(self, backends, token, *, cache_ttl=10, cache_capacity=128, upstream_timeout=3):
         self.backends = tuple(backends)
         if not self.backends:
@@ -113,7 +115,7 @@ class ProxyController:
                 return self.forward(method, target, outbound, body)
 
         directives = cache_directives(headers.get_all("Cache-Control", []))
-        if (route not in ("/employee", "/employees") or "If-Modified-Since" in headers
+        if (not self.cache.ttl or route not in ("/employee", "/employees") or "If-Modified-Since" in headers
                 or directives.intersection({"no-cache", "no-store", "max-age"})):
             return with_cache_status(self.forward(method, target, outbound, body), "BYPASS")
         key = target, outbound.get("Accept")
@@ -129,12 +131,15 @@ class ProxyController:
 
     def forward(self, method, target, outbound, body):
         last_response = None
-        for backend in self.ordered_backends():
+        for attempt, backend in enumerate(self.ordered_backends(), 1):
+            fields = {"component": self.component, "correlationId": outbound[CORRELATION_HEADER],
+                      "attempt": attempt, "backend": f"{backend.host}:{backend.port}", "method": method}
             connection = http.client.HTTPConnection(backend.host, backend.port, timeout=self.upstream_timeout)
             try:
                 try:
                     connection.connect()
-                except OSError:
+                except OSError as error:
+                    log_event("proxy.upstream", **fields, outcome="connect_error", error=type(error).__name__)
                     continue
                 connection.request(method, target, body=body if method != "GET" else None, headers=outbound)
                 with connection.getresponse() as upstream:
@@ -147,10 +152,12 @@ class ProxyController:
                         name: value for name in RESPONSE_HEADERS if (value := upstream.getheader(name)) is not None
                     }
                     response = Response(upstream.status, response_body, response_headers)
+                log_event("proxy.upstream", **fields, outcome="response", status=response.status)
                 if method != "GET" or response.status not in RETRYABLE:
                     return response
                 last_response = response
             except (OSError, http.client.HTTPException) as error:
+                log_event("proxy.upstream", **fields, outcome="transport_error", error=type(error).__name__)
                 # Once a write starts, a lost response cannot tell us whether it committed.
                 if method != "GET":
                     raise HTTPError(502, "Warehouse connection dropped during write") from error
