@@ -1,0 +1,119 @@
+{
+  "cache": [
+    {
+      "correlationId": "seed",
+      "status": 201,
+      "warehouse": "dw-healthy",
+      "cache": null,
+      "elapsedMs": 23.036,
+      "body": {
+        "name": "Ana",
+        "id": 1
+      }
+    },
+    {
+      "correlationId": "cache-miss",
+      "status": 200,
+      "warehouse": "dw-alternate",
+      "cache": "MISS",
+      "elapsedMs": 3.336,
+      "body": {
+        "name": "Ana",
+        "id": 1
+      }
+    },
+    {
+      "correlationId": "cache-hit",
+      "status": 200,
+      "warehouse": "dw-alternate",
+      "cache": "HIT",
+      "elapsedMs": 1.347,
+      "body": {
+        "name": "Ana",
+        "id": 1
+      }
+    },
+    {
+      "correlationId": "employee-edit",
+      "status": 200,
+      "warehouse": "dw-healthy",
+      "cache": null,
+      "elapsedMs": 8.437,
+      "body": {
+        "name": "Ana",
+        "id": 1,
+        "team": "Ops"
+      }
+    },
+    {
+      "correlationId": "after-edit",
+      "status": 200,
+      "warehouse": "dw-alternate",
+      "cache": "MISS",
+      "elapsedMs": 3.349,
+      "body": {
+        "name": "Ana",
+        "id": 1,
+        "team": "Ops"
+      }
+    }
+  ],
+  "stoppedWarehouse": {
+    "correlationId": "dw-stopped",
+    "status": 200,
+    "warehouse": "dw-healthy",
+    "cache": "MISS",
+    "elapsedMs": 266.847,
+    "body": {
+      "name": "Ana",
+      "id": 1,
+      "team": "Ops"
+    }
+  },
+  "slowWarehouse": {
+    "delayMs": 750.0,
+    "timeoutMs": 250.0,
+    "read": {
+      "correlationId": "dw-slow-read",
+      "status": 200,
+      "warehouse": "dw-healthy",
+      "cache": "MISS",
+      "elapsedMs": 276.921,
+      "body": {
+        "name": "Ana",
+        "id": 1,
+        "team": "Ops"
+      }
+    },
+    "write": {
+      "correlationId": "dw-slow-write",
+      "status": 502,
+      "warehouse": null,
+      "cache": null,
+      "elapsedMs": 262.828,
+      "body": {
+        "error": "Warehouse connection dropped during write"
+      }
+    },
+    "committedRevisions": [
+      {
+        "revision": 1,
+        "modified": "Mon, 07 Dec 2026 10:23:35 GMT",
+        "employee": {
+          "name": "Ana",
+          "id": 1,
+          "team": "Ops"
+        }
+      },
+      {
+        "revision": 2,
+        "modified": "Mon, 07 Dec 2026 10:23:36 GMT",
+        "employee": {
+          "name": "Ana",
+          "id": 1,
+          "team": "Finance"
+        }
+      }
+    ]
+  }
+}

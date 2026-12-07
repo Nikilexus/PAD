@@ -1,0 +1,22 @@
+{
+  "python": "3.12.16",
+  "os": "Windows",
+  "processor": "AMD64",
+  "method": "Sequential loopback GETs, one new client connection per request, 5 warmups per mode, same DW and document",
+  "withoutCache": {
+    "ttlSeconds": 0,
+    "requests": 200,
+    "cacheStatus": "BYPASS",
+    "medianMs": 3.634,
+    "p95Ms": 28.209,
+    "requestsPerSecond": 125.03
+  },
+  "withCache": {
+    "ttlSeconds": 120,
+    "requests": 200,
+    "cacheStatus": "HIT",
+    "medianMs": 0.967,
+    "p95Ms": 1.26,
+    "requestsPerSecond": 916.38
+  }
+}

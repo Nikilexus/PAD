@@ -1,0 +1,58 @@
+{
+  "events": [
+    {
+      "messageId": "88b55d9f-003b-4cc1-aef2-9c9a6ce0d951",
+      "correlationId": "seed",
+      "type": "employee.changed",
+      "aggregateId": "1",
+      "payload": {
+        "operation": "created",
+        "employee": {
+          "name": "Ana",
+          "id": 1
+        }
+      }
+    },
+    {
+      "messageId": "747c155a-a034-4834-beb2-ce8ff3422b1f",
+      "correlationId": "employee-edit",
+      "type": "employee.changed",
+      "aggregateId": "1",
+      "payload": {
+        "operation": "updated",
+        "employee": {
+          "name": "Ana",
+          "id": 1,
+          "team": "Ops"
+        },
+        "revision": 1
+      }
+    },
+    {
+      "messageId": "78af75d4-6478-42f9-994c-3ea78f64cb49",
+      "correlationId": "dw-slow-write",
+      "type": "employee.changed",
+      "aggregateId": "1",
+      "payload": {
+        "operation": "updated",
+        "employee": {
+          "name": "Ana",
+          "id": 1,
+          "team": "Finance"
+        },
+        "revision": 2
+      }
+    }
+  ],
+  "brokerActions": [
+    "PUBLISH",
+    "DELIVER",
+    "ACK",
+    "PUBLISH",
+    "DELIVER",
+    "ACK",
+    "PUBLISH",
+    "DELIVER",
+    "ACK"
+  ]
+}

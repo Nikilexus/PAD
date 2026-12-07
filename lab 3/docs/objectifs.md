@@ -18,7 +18,7 @@ Source de reference: `Agent mesagerie.pdf`.
 | Eliminarea abonatilor deconectati | TCP EOF/ACK deadline and UDP unsubscribe/missing ACK remove live subscriptions; old pending messages survive for reconnection |
 | Timeout ACK TCP | Configurable `SocketBrokerServer(ack_timeout=1.0)` bounds the entire ACK frame read |
 | Sincronizare si retry | `Condition(RLock())` protects broker state; handlers run outside it; capped exponential backoff between processing retries |
-| Versiune | `VERSION` and annotated Git tag `v1.1.0` |
+| Versiune | Repository tag `lab1-v1.1` for the Lab 1 release |
 | Publisher / Subscriber | Five publishers and ten subscribers configured in `src/api/main.py` |
 | Politici de livrare | ACK, NACK, retry, max attempts and DLQ in `Broker` |
 

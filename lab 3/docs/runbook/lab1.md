@@ -81,4 +81,4 @@ UDP crash removal and reconnect delivery. `tests/integration/test_grpc_service.p
 concurrent gRPC publishing and routing, wire validation, NACK retries and DLQ, deadlines, and
 recovery after both receiver disconnection and broker restart.
 
-The corrected release is recorded in `VERSION` and the annotated Git tag `v1.1.0`.
+For the Lab 1 release, see the repository's `lab1-v1.1` tag. This directory's `VERSION` tracks Lab 3.
