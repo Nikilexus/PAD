@@ -15,7 +15,7 @@
     "id": { "type": "string", "minLength": 1 },
     "timestamp": { "type": "string", "format": "date-time" },
     "correlation_id": { "type": "string", "minLength": 1 },
-    "schema_version": { "type": "integer", "minimum": 1 },
+    "schema_version": { "type": "integer", "const": 1 },
     "aggregate_id": { "type": "string", "minLength": 1 },
     "type": {
       "type": "string",

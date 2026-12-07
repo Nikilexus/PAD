@@ -34,7 +34,7 @@ Five publishers send order events to a broker. Ten subscribers receive the event
 
 The integration service acts as a broker/adapter and supports:
 
-- message id, timestamp, correlation id and schema version
+- broker-side validation of order events against contract version 1
 - FIFO ordering per named consumer across its live subscriptions
 - ACK/NACK
 - retry with attempt counter and capped exponential backoff
@@ -42,9 +42,9 @@ The integration service acts as a broker/adapter and supports:
 - background delivery jobs; publishers wait for durable acceptance, independently of receiver ACKs
 - thread-safe broker state and FIFO delivery per consumer across its live subscriptions
 - disconnected receiver removal and a configurable TCP ACK deadline (default 1 second)
-- idempotent consumers
+- persistent consumer deduplication committed with the order effect
 - dead-letter queue after repeated failure
-- correlated structured logs
+- correlated JSON Lines logs appended to disk
 - exception handling for an unexpectedly disconnected publisher or failing subscriber
 - JSON message frames for the socket transport
 - selectable TCP or UDP socket sender-broker-receiver communication
@@ -110,7 +110,7 @@ python -m unittest discover -s tests -p "test_*.py"
 
 ## Persistence and Delivery Jobs
 
-Version: **1.1.0**, Git tag: **v1.1.0**.
+Version **1.1.0**, Git tag **lab1-v1.1**.
 
 `Broker()` saves its queue to `data/broker.sqlite3` using SQLite transactions and
 `synchronous=FULL`. The local, TCP, UDP and RPC demos use separate files under `data/`.
@@ -132,15 +132,37 @@ Receiver subscriptions are live connections and must be registered again after r
 **same consumer name and event type** to recover pending deliveries. A TCP EOF or ACK timeout
 removes the live subscription and retains its unacknowledged work for reconnection. Idle TCP
 disconnects are detected as well. UDP supports graceful unsubscribe; a crashed UDP receiver is
-removed after its next missing ACK. Future messages are routed to current subscribers.
+removed after its next missing ACK. Future fan-out goes to current subscribers. The
+[delivery ADR](docs/adr/0001-delivery-guarantee.md) explains the offline routing policy.
 
 When a topic has no subscribers, its messages remain stored and are assigned to the first receiver
 that subscribes to that topic. `pending_count` includes these and offline receivers' deliveries;
 `wait_idle()` ignores offline work. Call `server.stop()` and then `broker.close()` when shutting down.
-For a file backup while stopped, copy the SQLite file; do not delete `data/` if recovery is needed.
+While stopped, back up both the broker database and its companion
+`<broker-store>.consumers.sqlite3` file. File-backed brokers append logs to
+`<broker-store>.jsonl` by default. Each line includes UTC timestamp, action, message ID,
+correlation ID, event type, consumer, delivery sequence and attempt. Failure entries
+also include the reason.
 
 ## Delivery Guarantee
 
-The broker provides **at-least-once delivery**: a message can be delivered more than once if a consumer fails before ACK or if the broker restarts before recording the ACK. Consumers remember processed message ids during their lifetime to ignore duplicates. This demo's consumer idempotency records are in memory; applications requiring deduplication across consumer restarts must persist those records with their business changes.
+The broker provides **at-least-once delivery** for accepted deliveries. A restart or lost
+ACK can cause redelivery. A consumer commits the order effect together with its message
+ID in SQLite before sending ACK. If the same consumer receives that ID again, it
+acknowledges without repeating the effect. See the [seven-point failure evidence](docs/runbook/lab1.md#failure-scenario).
 
 `at-most-once` would ACK before processing and risk message loss. This project chooses `at-least-once` because failed processing is retried and unresolved messages move to the DLQ.
+
+## Broker Service and Health Check
+
+Copy `.env.example` to `.env` to customize the Compose service. With the defaults:
+
+```bash
+docker compose up -d
+curl -fsS http://127.0.0.1:8765/health
+```
+
+You can also start the XML-RPC service with `python scripts/run_broker.py`. Set the
+variables from `.env.example` in the shell to override its defaults. `GET /health`
+returns HTTP 200 with `{"status":"ok"}` when the workers are alive and the broker
+database responds, or HTTP 503 when the running HTTP service detects an unhealthy broker.

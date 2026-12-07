@@ -36,6 +36,8 @@ def message_to_dict(message: Message) -> dict[str, Any]:
 
 
 def message_from_dict(data: dict[str, Any]) -> Message:
+    if not isinstance(data, dict):
+        raise ProtocolError("message must be an object")
     missing = REQUIRED_MESSAGE_FIELDS.difference(data)
     if missing:
         raise ProtocolError(f"message missing fields: {', '.join(sorted(missing))}")
@@ -43,15 +45,15 @@ def message_from_dict(data: dict[str, Any]) -> Message:
         raise ProtocolError("message payload must be an object")
 
     return Message(
-        id=str(data["id"]),
-        timestamp=str(data["timestamp"]),
-        correlation_id=str(data["correlation_id"]),
-        schema_version=int(data["schema_version"]),
-        aggregate_id=str(data["aggregate_id"]),
-        type=str(data["type"]),
+        id=data["id"],
+        timestamp=data["timestamp"],
+        correlation_id=data["correlation_id"],
+        schema_version=data["schema_version"],
+        aggregate_id=data["aggregate_id"],
+        type=data["type"],
         payload=data["payload"],
-        attempts=int(data.get("attempts", 0)),
-        delivery_sequence=int(data.get("delivery_sequence", 0)),
+        attempts=data.get("attempts", 0),
+        delivery_sequence=data.get("delivery_sequence", 0),
     )
 
 
@@ -62,7 +64,7 @@ def encode_json_frame(data: dict[str, Any]) -> bytes:
 def decode_json_frame(frame: bytes) -> dict[str, Any]:
     try:
         data = json.loads(frame.decode("utf-8"))
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ProtocolError("invalid JSON frame") from exc
 
     if not isinstance(data, dict):

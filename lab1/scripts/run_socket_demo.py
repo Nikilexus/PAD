@@ -21,6 +21,7 @@ from src.consumers.order_consumers import (
     ReportingConsumer,
     ShippingConsumer,
     WarehouseConsumer,
+    consumer_store_for,
 )
 from src.integration_service.broker import Broker
 from src.integration_service.message import Message
@@ -62,17 +63,19 @@ def main() -> None:
         DemoPublisher("shipping-publisher", "order.shipped"),
         DemoPublisher("support-publisher", "order.cancelled"),
     ]
+    storage_path = args.store or f"data/{args.transport}-demo.sqlite3"
+    consumer_store = consumer_store_for(storage_path)
     consumers = [
-        BillingConsumer(),
-        WarehouseConsumer(),
-        NotificationConsumer(),
-        AuditConsumer(),
-        AnalyticsConsumer(),
-        ShippingConsumer(),
-        InventoryConsumer(),
-        FraudConsumer(),
-        LoyaltyConsumer(),
-        ReportingConsumer(),
+        BillingConsumer(consumer_store),
+        WarehouseConsumer(consumer_store),
+        NotificationConsumer(consumer_store),
+        AuditConsumer(consumer_store),
+        AnalyticsConsumer(consumer_store),
+        ShippingConsumer(consumer_store),
+        InventoryConsumer(consumer_store),
+        FraudConsumer(consumer_store),
+        LoyaltyConsumer(consumer_store),
+        ReportingConsumer(consumer_store),
     ]
 
     if interactive:
@@ -124,7 +127,7 @@ def main() -> None:
         )
 
     broker = Broker(max_attempts=2 if disconnected_consumer_names else 3,
-                    storage_path=args.store or f"data/{args.transport}-demo.sqlite3")
+                    storage_path=storage_path)
     server = UdpBrokerServer(broker) if args.transport == "udp" else SocketBrokerServer(broker)
     receiver_class = UdpReceiver if args.transport == "udp" else SocketReceiver
     sender_class = UdpSender if args.transport == "udp" else SocketSender
@@ -200,6 +203,8 @@ def main() -> None:
             receiver.stop()
         server.stop()
         broker.close()
+        for consumer in consumers:
+            consumer.close()
 
 
 def choose(title: str, options: list[str]) -> str:

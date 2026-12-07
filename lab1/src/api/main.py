@@ -9,23 +9,27 @@ from src.consumers.order_consumers import (
     ReportingConsumer,
     ShippingConsumer,
     WarehouseConsumer,
+    consumer_store_for,
 )
 from src.integration_service.broker import Broker
 from src.order_service.producer import OrderProducer
 
 
-def build_app(storage_path: str = "data/local-broker.sqlite3") -> tuple[list[OrderProducer], Broker]:
-    broker = Broker(max_attempts=3, storage_path=storage_path)
-    billing = BillingConsumer()
-    warehouse = WarehouseConsumer()
-    notification = NotificationConsumer()
-    audit = AuditConsumer()
-    analytics = AnalyticsConsumer()
-    shipping = ShippingConsumer()
-    inventory = InventoryConsumer()
-    fraud = FraudConsumer()
-    loyalty = LoyaltyConsumer()
-    reporting = ReportingConsumer()
+def build_app(
+    storage_path: str = "data/local-broker.sqlite3", log_path: str | None = None,
+) -> tuple[list[OrderProducer], Broker]:
+    broker = Broker(max_attempts=3, storage_path=storage_path, log_path=log_path)
+    consumer_store = consumer_store_for(storage_path)
+    billing = BillingConsumer(consumer_store)
+    warehouse = WarehouseConsumer(consumer_store)
+    notification = NotificationConsumer(consumer_store)
+    audit = AuditConsumer(consumer_store)
+    analytics = AnalyticsConsumer(consumer_store)
+    shipping = ShippingConsumer(consumer_store)
+    inventory = InventoryConsumer(consumer_store)
+    fraud = FraudConsumer(consumer_store)
+    loyalty = LoyaltyConsumer(consumer_store)
+    reporting = ReportingConsumer(consumer_store)
 
     broker.subscribe("order.created", billing)
     broker.subscribe("order.created", warehouse)

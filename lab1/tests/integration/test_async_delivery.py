@@ -3,9 +3,11 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from xmlrpc.client import Fault
 
 from src.integration_service.broker import Broker, ConsumerDisconnectedError
-from src.integration_service.protocol import decode_json_frame, encode_json_frame
+from src.integration_service.protocol import ProtocolError, decode_json_frame, encode_json_frame
 from src.integration_service.rpc_service import RpcBrokerServer, RpcSender
 from src.integration_service.socket_transport import (
     RemoteSocketConsumer, SocketBrokerServer, SocketReceiver, SocketSender,
@@ -35,6 +37,27 @@ def wait_for(predicate, timeout: float = 2) -> bool:
 
 
 class AsyncDeliveryTest(unittest.TestCase):
+    def test_all_transports_reject_string_schema_version_without_coercion(self) -> None:
+        for server_class, sender_class, rejection in [
+            (SocketBrokerServer, SocketSender, ProtocolError),
+            (UdpBrokerServer, UdpSender, ProtocolError),
+            (RpcBrokerServer, RpcSender, Fault),
+        ]:
+            with self.subTest(transport=server_class.__name__):
+                broker = Broker(storage_path=":memory:")
+                server = server_class(broker)
+                server.start()
+                try:
+                    sender = sender_class(server.address)
+                    message = new_message()
+                    with self.assertRaisesRegex(rejection, "unsupported schema_version"):
+                        sender.publish(replace(message, schema_version="1"))
+                    self.assertEqual(broker.pending_count, 0)
+                    self.assertEqual(sender.publish(message).delivery_sequence, 1)
+                finally:
+                    server.stop()
+                    broker.close()
+
     def test_tcp_udp_and_rpc_publish_return_while_consumer_is_blocked(self) -> None:
         for server_class, sender_class in [
             (SocketBrokerServer, SocketSender), (UdpBrokerServer, UdpSender), (RpcBrokerServer, RpcSender),

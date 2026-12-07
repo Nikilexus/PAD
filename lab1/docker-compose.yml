@@ -4,4 +4,17 @@ services:
     working_dir: /app
     volumes:
       - .:/app
-    command: python scripts/run_demo.py
+    environment:
+      LAB1_HOST: ${LAB1_HOST:-0.0.0.0}
+      LAB1_PORT: ${LAB1_PORT:-8765}
+      LAB1_BROKER_STORE: ${LAB1_BROKER_STORE:-data/service-broker.sqlite3}
+      LAB1_LOG_PATH: ${LAB1_LOG_PATH:-}
+    ports:
+      - "127.0.0.1:${LAB1_PORT:-8765}:${LAB1_PORT:-8765}"
+    command: python scripts/run_broker.py
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['LAB1_PORT'] + '/health', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

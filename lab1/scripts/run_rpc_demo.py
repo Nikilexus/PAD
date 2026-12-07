@@ -5,15 +5,16 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.consumers.order_consumers import BillingConsumer
+from src.consumers.order_consumers import BillingConsumer, consumer_store_for
 from src.integration_service.broker import Broker
 from src.integration_service.message import Message
 from src.integration_service.rpc_service import RpcBrokerServer, RpcSender
 
 
 def main() -> None:
-    broker = Broker(max_attempts=3, storage_path="data/rpc-demo.sqlite3")
-    consumer = BillingConsumer()
+    storage_path = "data/rpc-demo.sqlite3"
+    broker = Broker(max_attempts=3, storage_path=storage_path)
+    consumer = BillingConsumer(consumer_store_for(storage_path))
     broker.subscribe("order.created", consumer)
     server = RpcBrokerServer(broker)
     server.start()
@@ -41,6 +42,7 @@ def main() -> None:
     finally:
         server.stop()
         broker.close()
+        consumer.close()
 
 
 if __name__ == "__main__":

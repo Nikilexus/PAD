@@ -1,15 +1,18 @@
 ﻿from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
 from src.integration_service.message import Message
-from src.integration_service.protocol import message_from_dict, message_to_dict
+from src.integration_service.order_contract import validate_order_event
+from src.integration_service.protocol import ProtocolError, message_from_dict, message_to_dict
 
 
 class Consumer(Protocol):
@@ -37,6 +40,7 @@ class Broker:
     def __init__(
         self, max_attempts: int = 3, storage_path: str | Path = "data/broker.sqlite3",
         retry_backoff: float = 0.1, max_backoff: float = 5.0,
+        log_path: str | Path | None = None,
     ) -> None:
         if max_attempts < 1 or retry_backoff < 0 or max_backoff < retry_backoff:
             raise ValueError("invalid retry configuration")
@@ -51,6 +55,15 @@ class Broker:
         self._running = False
         if str(storage_path) != ":memory:":
             Path(storage_path).parent.mkdir(parents=True, exist_ok=True)
+            if log_path is None:
+                log_path = f"{storage_path}.jsonl"
+        self._event_logger = logging.Logger(__name__, level=logging.INFO)
+        self._event_logger.addHandler(logging.NullHandler())
+        self._event_sink = None
+        if log_path is not None:
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            self._event_sink = logging.FileHandler(log_path, encoding="utf-8")
+            self._event_logger.addHandler(self._event_sink)
         self._db = sqlite3.connect(str(storage_path), check_same_thread=False)
         self._db.execute("PRAGMA synchronous = FULL")
         self._db.executescript("""
@@ -107,19 +120,23 @@ class Broker:
             return list(self._subscribers.get(event_type, {}).values())
 
     def publish(self, message: Message) -> Message:
+        validate_order_event(message)
         with self._condition:
             with self._db:
                 self._db.execute("UPDATE metadata SET value = value + 1 WHERE key = 'sequence'")
                 sequence = self._db.execute("SELECT value FROM metadata WHERE key = 'sequence'").fetchone()[0]
                 # Serialize now so callers cannot mutate a queued payload after acceptance.
                 published = replace(message, attempts=0, delivery_sequence=sequence)
-                encoded = json.dumps(message_to_dict(published))
+                try:
+                    encoded = json.dumps(message_to_dict(published), allow_nan=False)
+                except (TypeError, ValueError, RecursionError) as exc:
+                    raise ProtocolError("message must be JSON serializable") from exc
                 names = list(self._subscribers.get(message.type, {})) or [None]
                 self._db.executemany(
                     "INSERT INTO deliveries (message, event_type, consumer) VALUES (?, ?, ?)",
                     [(encoded, message.type, name) for name in names],
                 )
-            self._logs.append(self._log("PUBLISH", published, None))
+            self._log("PUBLISH", published, None)
             self._condition.notify_all()
             return published
 
@@ -150,6 +167,18 @@ class Broker:
         self.stop_workers()
         with self._condition:
             self._db.close()
+            if self._event_sink is not None:
+                self._event_sink.close()
+
+    def health(self) -> dict[str, str]:
+        with self._condition:
+            if not self._running or not all(worker.is_alive() for worker in self._workers):
+                return {"status": "unhealthy"}
+            try:
+                self._db.execute("SELECT value FROM metadata WHERE key = 'sequence'").fetchone()
+            except sqlite3.Error:
+                return {"status": "unhealthy"}
+            return {"status": "ok"}
 
     def wait_idle(self, timeout: float = 5) -> bool:
         """Wait for live subscribers' work, including retries; offline work stays stored."""
@@ -202,7 +231,7 @@ class Broker:
                 self._db.execute("UPDATE deliveries SET state = 'inflight', message = ? WHERE id = ?",
                                  (json.dumps(message_to_dict(message)), job_id))
             self._active.add(name)
-            self._logs.append(self._log("DELIVER", message, name))
+            self._log("DELIVER", message, name)
             return job_id, message, consumer
         return None
 
@@ -225,29 +254,42 @@ class Broker:
             failure = exc
         with self._condition:
             try:
+                actions = []
                 with self._db:
                     if failure is None:
                         self._db.execute("DELETE FROM deliveries WHERE id = ?", (job_id,))
-                        self._logs.append(self._log("ACK", message, consumer.name))
+                        actions.append("ACK")
                     elif isinstance(failure, ConsumerDisconnectedError):
                         self.unsubscribe(message.type, consumer)
                         self._db.execute("UPDATE deliveries SET state = 'queued' WHERE id = ?", (job_id,))
-                        self._logs.append(self._log("DISCONNECT", message, consumer.name))
+                        actions.append("DISCONNECT")
                     else:
-                        self._logs.append(self._log("NACK", message, consumer.name))
+                        actions.append("NACK")
                         if message.attempts >= self.max_attempts:
                             self._db.execute("UPDATE deliveries SET state = 'dlq', reason = ? WHERE id = ?",
                                              (str(failure), job_id))
-                            self._logs.append(self._log("DLQ", message, consumer.name))
+                            actions.append("DLQ")
                         else:
                             delay = min(self.max_backoff, self.retry_backoff * 2 ** min(message.attempts - 1, 30))
                             self._db.execute("UPDATE deliveries SET state = 'queued', available_at = ?, reason = ? WHERE id = ?",
                                              (time.time() + delay, str(failure), job_id))
-                            self._logs.append(self._log("RETRY", message, consumer.name))
+                            actions.append("RETRY")
+                for action in actions:
+                    self._log(action, message, consumer.name, str(failure) if failure is not None else None)
             finally:
                 self._active.discard(consumer.name)
                 self._condition.notify_all()
 
-    @staticmethod
-    def _log(action: str, message: Message, consumer: str | None) -> LogEntry:
-        return LogEntry(action, message.id, message.correlation_id, consumer, message.attempts)
+    def _log(self, action: str, message: Message, consumer: str | None, reason: str | None = None) -> None:
+        entry = LogEntry(action, message.id, message.correlation_id, consumer, message.attempts)
+        self._logs.append(entry)
+        if self._event_sink is not None:
+            event = {
+                "timestamp": datetime.now(UTC).isoformat(),
+                **asdict(entry),
+                "event_type": message.type,
+                "delivery_sequence": message.delivery_sequence,
+            }
+            if reason is not None:
+                event["reason"] = reason
+            self._event_logger.info(json.dumps(event))

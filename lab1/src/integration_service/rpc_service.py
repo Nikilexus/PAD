@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass
+from http import HTTPStatus
 from xmlrpc.client import ServerProxy
-from xmlrpc.server import SimpleXMLRPCServer
+from xmlrpc.server import SimpleXMLRPCRequestHandler, SimpleXMLRPCServer
 
 from src.integration_service.broker import Broker
 from src.integration_service.message import Message
@@ -17,10 +18,27 @@ class RpcAddress:
     port: int
 
 
+class RpcRequestHandler(SimpleXMLRPCRequestHandler):
+    def do_GET(self) -> None:
+        if self.path != "/health":
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        health = self.server.health()
+        body = json.dumps(health).encode("utf-8")
+        self.send_response(HTTPStatus.OK if health["status"] == "ok" else HTTPStatus.SERVICE_UNAVAILABLE)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class RpcBrokerServer:
     def __init__(self, broker: Broker | None = None, host: str = "127.0.0.1", port: int = 0) -> None:
         self.broker = broker or Broker(storage_path="data/rpc-broker.sqlite3")
-        self._server = SimpleXMLRPCServer((host, port), allow_none=True, logRequests=False)
+        self._server = SimpleXMLRPCServer(
+            (host, port), requestHandler=RpcRequestHandler, allow_none=True, logRequests=False,
+        )
+        self._server.health = self.broker.health
         self._server.register_function(self.publish_json, "publish_json")
         self._server.register_function(self.subscribers_json, "subscribers_json")
         self._thread: threading.Thread | None = None

@@ -20,7 +20,8 @@ class SocketTransportTest(unittest.TestCase):
         server = SocketBrokerServer(Broker(max_attempts=2, storage_path=":memory:"))
         self.addCleanup(server.broker.close)
         server.start()
-        consumer = BillingConsumer()
+        consumer = BillingConsumer(":memory:")
+        self.addCleanup(consumer.close)
         receiver = SocketReceiver(server.address, "order.created", consumer)
 
         try:
@@ -66,7 +67,8 @@ class SocketTransportTest(unittest.TestCase):
         server = UdpBrokerServer(Broker(max_attempts=2, storage_path=":memory:"))
         self.addCleanup(server.broker.close)
         server.start()
-        consumer = BillingConsumer()
+        consumer = BillingConsumer(":memory:")
+        self.addCleanup(consumer.close)
         receiver = UdpReceiver(server.address, "order.created", consumer)
 
         try:
@@ -96,7 +98,8 @@ class SocketTransportTest(unittest.TestCase):
         server = UdpBrokerServer(Broker(max_attempts=2, storage_path=":memory:"))
         self.addCleanup(server.broker.close)
         server.start()
-        consumer = BillingConsumer()
+        consumer = BillingConsumer(":memory:")
+        self.addCleanup(consumer.close)
         receiver = UdpReceiver(server.address, "order.created", consumer)
 
         try:

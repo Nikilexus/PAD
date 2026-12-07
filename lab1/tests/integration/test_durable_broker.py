@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import subprocess
 import sys
@@ -9,12 +10,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
+from src.consumers.order_consumers import BillingConsumer, consumer_store_for
 from src.integration_service.broker import Broker
 from src.integration_service.message import Message
 
 
 def new_message(index: int = 1) -> Message:
-    return Message.new("order.created", f"ORD-{index}", f"corr-{index}", {"order_id": f"ORD-{index}"})
+    return Message.new(
+        "order.created", f"ORD-{index}", f"corr-{index}",
+        {"order_id": f"ORD-{index}", "customer_id": "CUST-1", "amount": 10},
+    )
 
 
 class RecordingConsumer:
@@ -53,36 +58,56 @@ class DurableBrokerTest(unittest.TestCase):
             finally:
                 restored.close()
 
-    def test_abrupt_process_exit_recovers_inflight_delivery(self) -> None:
+    def test_crash_after_committed_effect_before_ack(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "broker.sqlite3"
-            # Exit inside handle(), after the claim commits but before an ACK exists.
+            effects_path = consumer_store_for(path)
             script = '''
 import os, sys
+from src.consumers.order_consumers import BillingConsumer
 from src.integration_service.broker import Broker
 from src.integration_service.message import Message
-class Crash:
-    name = "receiver"
+class Crash(BillingConsumer):
     def handle(self, message):
-        os._exit(0)
+        super().handle(message)
+        os._exit(42)
 broker = Broker(storage_path=sys.argv[1])
-broker.subscribe("order.created", Crash())
-broker.publish(Message.new("order.created", "ORD-1", "corr-crash", {}))
+broker.subscribe("order.created", Crash(sys.argv[2]))
+broker.publish(Message.new("order.created", "ORD-1", "corr-crash", {
+    "order_id": "ORD-1", "customer_id": "CUST-1", "amount": 10,
+}))
 broker.dispatch_all()
 '''
-            subprocess.run([sys.executable, "-c", script, str(path)], check=True, timeout=10)
+            result = subprocess.run([sys.executable, "-c", script, str(path), effects_path], timeout=10)
+            self.assertEqual(result.returncode, 42)
             with closing(sqlite3.connect(path)) as db:
-                self.assertEqual(db.execute("SELECT state FROM deliveries").fetchone()[0], "inflight")
-            broker = Broker(storage_path=path)
-            try:
-                consumer = RecordingConsumer()
+                state, encoded = db.execute("SELECT state, message FROM deliveries").fetchone()
+                self.assertEqual(state, "inflight")
+            message_id = json.loads(encoded)["id"]
+            with closing(sqlite3.connect(effects_path)) as db:
+                self.assertEqual(db.execute("SELECT message_id, order_id FROM order_effects").fetchall(),
+                                 [(message_id, "ORD-1")])
+            log_path = Path(f"{path}.jsonl")
+            before = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([entry["action"] for entry in before], ["PUBLISH", "DELIVER"])
+
+            with closing(Broker(storage_path=path)) as broker, closing(BillingConsumer(effects_path)) as consumer:
                 broker.subscribe("order.created", consumer)
                 broker.dispatch_all()
-                self.assertEqual(len(consumer.messages), 1)
-                self.assertEqual(consumer.messages[0].attempts, 2)
+                self.assertEqual(consumer.processed_orders, ["ORD-1"])
+                self.assertEqual(consumer.processed_message_ids, {message_id})
                 self.assertEqual(broker.pending_count, 0)
-            finally:
-                broker.close()
+                self.assertEqual(broker.dlq, [])
+
+            entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(entry["action"], entry["attempt"]) for entry in entries],
+                             [("PUBLISH", 0), ("DELIVER", 1), ("DELIVER", 2), ("ACK", 2)])
+            self.assertEqual({entry["message_id"] for entry in entries}, {message_id})
+            self.assertEqual({entry["correlation_id"] for entry in entries}, {"corr-crash"})
+            print(f"\nCrash evidence (message_id={message_id}, exit=42, state=inflight):")
+            for entry in entries:
+                print(json.dumps(entry))
+            print("order_effects=1, pending=0, dlq=0")
 
     def test_dlq_and_attempt_count_survive_restart(self) -> None:
         class Failing(RecordingConsumer):

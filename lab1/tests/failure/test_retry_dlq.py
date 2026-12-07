@@ -10,7 +10,8 @@ class RetryDlqTest(unittest.TestCase):
     def test_consumer_failure_before_ack_is_retried_then_acknowledged(self) -> None:
         broker = Broker(max_attempts=3, storage_path=":memory:")
         self.addCleanup(broker.close)
-        consumer = FailingBeforeAckConsumer(fail_times=1)
+        consumer = FailingBeforeAckConsumer(fail_times=1, storage_path=":memory:")
+        self.addCleanup(consumer.close)
         broker.subscribe("order.created", consumer)
         message = Message.new(
             event_type="order.created",
@@ -30,7 +31,8 @@ class RetryDlqTest(unittest.TestCase):
     def test_consumer_failure_before_ack_moves_message_to_dlq(self) -> None:
         broker = Broker(max_attempts=3, storage_path=":memory:")
         self.addCleanup(broker.close)
-        consumer = FailingBeforeAckConsumer(fail_times=10)
+        consumer = FailingBeforeAckConsumer(fail_times=10, storage_path=":memory:")
+        self.addCleanup(consumer.close)
         broker.subscribe("order.created", consumer)
         message = Message.new(
             event_type="order.created",
