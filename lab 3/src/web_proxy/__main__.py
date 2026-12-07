@@ -1,4 +1,4 @@
-"""Run a warehouse node or the Lab 3 reverse proxy."""
+"""Run the Lab 3 warehouse, reverse proxy or event relay."""
 
 import argparse
 import logging
@@ -7,8 +7,11 @@ import os
 import re
 from contextlib import closing
 
+from src.integration_service.socket_transport import SocketSender, TransportAddress
+
 from .http import LabHTTPServer, log_event
 from .proxy import Backend, ProxyController
+from .relay import relay_events
 from .warehouse import WarehouseController, WarehouseStore
 
 
@@ -22,6 +25,12 @@ def main():
     warehouse.add_argument("--name", default="dw")
     warehouse.add_argument("--behind-proxy", action="store_true",
                            help="require the matching PAD_PROXY_TOKEN from the proxy")
+    warehouse.add_argument("--employee-events", action="store_true", help="enqueue employee changes for the broker")
+
+    relay = commands.add_parser("relay", help="publish queued employee events to a TCP broker")
+    relay.add_argument("--db", default="data/warehouse.sqlite3")
+    relay.add_argument("--broker-host", default="127.0.0.1")
+    relay.add_argument("--broker-port", type=int, required=True)
 
     proxy = commands.add_parser("proxy", help="serve the reverse proxy")
     proxy.add_argument("--port", type=int, default=8080)
@@ -33,6 +42,15 @@ def main():
         command.add_argument("--host", default="127.0.0.1")
 
     args = parser.parse_args()
+    if args.command == "relay":
+        if not 1 <= args.broker_port <= 65535:
+            parser.error("broker port must be between 1 and 65535")
+        address = TransportAddress(args.broker_host, args.broker_port)
+        try:
+            relay_events(WarehouseStore(args.db), SocketSender(address))
+        except KeyboardInterrupt:
+            pass
+        return
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     token = os.environ.get("PAD_PROXY_TOKEN") if args.command == "proxy" or args.behind_proxy else None
@@ -41,7 +59,8 @@ def main():
     if args.command == "warehouse":
         if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", args.name):
             parser.error("warehouse name must contain 1–64 letters, digits, dots, dashes or underscores")
-        controller = WarehouseController(WarehouseStore(args.db), args.name, token)
+        store = WarehouseStore(args.db, employee_events=args.employee_events)
+        controller = WarehouseController(store, args.name, token)
     else:
         if not math.isfinite(args.cache_ttl) or args.cache_ttl < 0 or not 1 <= args.cache_capacity <= 4096:
             parser.error("use a finite nonnegative cache TTL and a cache capacity between 1 and 4096")

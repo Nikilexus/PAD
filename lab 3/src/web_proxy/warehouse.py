@@ -9,6 +9,10 @@ from contextlib import closing, contextmanager
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import parse_qs
+from uuid import uuid4
+
+from src.integration_service.message import Message
+from src.integration_service.protocol import message_from_dict, message_to_dict
 
 from .formats import decode_employee, negotiate, representation
 from .http import CORRELATION_HEADER, HTTPError, MAX_BODY, Response, encode_json, log_event
@@ -17,11 +21,13 @@ from .http import CORRELATION_HEADER, HTTPError, MAX_BODY, Response, encode_json
 SQLITE_MAX_INT = 2**63 - 1
 DECIMAL = re.compile(r"[0-9]{1,19}")
 PROXY_TOKEN_HEADER = "X-Proxy-Token"
+EMPLOYEE_CHANGED = "employee.changed"
 
 
 class WarehouseStore:
-    def __init__(self, path):
+    def __init__(self, path, *, employee_events=False):
         self.path = Path(path)
+        self.employee_events = employee_events
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.executescript("""
@@ -33,6 +39,9 @@ class WarehouseStore:
                     source TEXT, modified INTEGER NOT NULL, document TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS changes_source_revision ON changes(source, revision);
+                CREATE TABLE IF NOT EXISTS employee_outbox (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -53,19 +62,21 @@ class WarehouseStore:
             rows = db.execute("SELECT document FROM employees ORDER BY id LIMIT ? OFFSET ?", (limit, offset))
             return [json.loads(document) for (document,) in rows]
 
-    def put(self, employee_id, source, employee):
+    def put(self, employee_id, source, employee, correlation_id=None):
         document = stored_document(employee)
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            exists = db.execute("SELECT 1 FROM employees WHERE id = ?", (employee_id,)).fetchone()
+            previous = db.execute("SELECT document FROM employees WHERE id = ?", (employee_id,)).fetchone()
             db.execute("""
                 INSERT INTO employees (id, source, document) VALUES (?, ?, ?)
                 ON CONFLICT(id) DO UPDATE
                 SET source = COALESCE(excluded.source, employees.source), document = excluded.document
             """, (employee_id, source, document))
-        return 200 if exists else 201
+            if self.employee_events and (previous is None or previous[0] != document):
+                self.enqueue_event(db, "created" if previous is None else "replaced", employee, correlation_id)
+        return 201 if previous is None else 200
 
-    def edit(self, employee_id, patch):
+    def edit(self, employee_id, patch, correlation_id=None):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT source, document FROM employees WHERE id = ?", (employee_id,)).fetchone()
@@ -77,9 +88,30 @@ class WarehouseStore:
             updated = stored_document(employee)
             if updated != document:
                 db.execute("UPDATE employees SET document = ? WHERE id = ?", (updated, employee_id))
-                db.execute("INSERT INTO changes (source, modified, document) VALUES (?, ?, ?)",
-                           (source, int(time.time()), updated))
+                revision = db.execute("INSERT INTO changes (source, modified, document) VALUES (?, ?, ?)",
+                                      (source, int(time.time()), updated)).lastrowid
+                if self.employee_events:
+                    self.enqueue_event(db, "updated", employee, correlation_id, revision)
         return employee
+
+    @staticmethod
+    def enqueue_event(db, operation, employee, correlation_id, revision=None):
+        payload = {"operation": operation, "employee": employee}
+        if revision is not None:
+            payload["revision"] = revision
+        message = Message.new(EMPLOYEE_CHANGED, str(employee["id"]), correlation_id or uuid4().hex, payload)
+        db.execute("INSERT INTO employee_outbox (message) VALUES (?)", (json.dumps(message_to_dict(message)),))
+
+    def next_event(self):
+        with self.connection() as db:
+            row = db.execute("SELECT sequence, message FROM employee_outbox ORDER BY sequence LIMIT 1").fetchone()
+        if row is not None:
+            sequence, message = row
+            return sequence, message_from_dict(json.loads(message))
+
+    def confirm_event(self, sequence):
+        with self.connection() as db:
+            db.execute("DELETE FROM employee_outbox WHERE sequence = ?", (sequence,))
 
     def changes(self, after, limit, source, since):
         query = "SELECT revision, modified, document FROM changes WHERE revision > ?"
@@ -205,10 +237,11 @@ class WarehouseController:
                     raise HTTPError(400, "Query and document employee IDs differ")
                 employee["id"] = employee_id
                 if method == "PUT":
-                    status = self.store.put(employee_id, source_name(headers.get("From")), employee)
+                    status = self.store.put(employee_id, source_name(headers.get("From")), employee,
+                                            headers[CORRELATION_HEADER])
                     result = employee
                     if status == 201:
                         reply_headers["Location"] = f"/employee/?id={employee_id}"
                 else:
-                    result = self.store.edit(employee_id, employee)
+                    result = self.store.edit(employee_id, employee, headers[CORRELATION_HEADER])
         return representation(status, media_type, root, result, **reply_headers)

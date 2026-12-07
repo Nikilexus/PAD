@@ -6,11 +6,15 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Queue
 from xml.etree import ElementTree
 
+from src.integration_service.broker import Broker
+from src.integration_service.socket_transport import SocketBrokerServer, SocketReceiver, SocketSender
 from src.web_proxy.http import LabHTTPServer, Response
 from src.web_proxy.proxy import Backend, ProxyController, ResponseCache
-from src.web_proxy.warehouse import WarehouseController, WarehouseStore
+from src.web_proxy.relay import publish_next
+from src.web_proxy.warehouse import EMPLOYEE_CHANGED, WarehouseController, WarehouseStore
 
 
 TOKEN = "integration-token"
@@ -31,8 +35,8 @@ class WebProxyTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
-    def warehouse(self, name="direct", token=None):
-        return self.serve(WarehouseController(WarehouseStore(self.db), name, token), True)
+    def warehouse(self, name="direct", token=None, *, employee_events=False):
+        return self.serve(WarehouseController(WarehouseStore(self.db, employee_events=employee_events), name, token), True)
 
     def proxy(self, *warehouses, **options):
         backends = [Backend(*server.server_address) for server in warehouses]
@@ -206,6 +210,65 @@ class WebProxyTests(unittest.TestCase):
             self.assertEqual(cache.lookup("employee"), (None, None))
         cache.store("employee", old_generation, Response(200, b"old"))
         self.assertIsNone(cache.lookup("employee")[0])
+
+    def test_committed_employee_events_survive_failed_publish_and_reach_tcp_subscriber(self):
+        endpoint = self.proxy(self.warehouse("dw1", TOKEN, employee_events=True),
+                              self.warehouse("dw2", TOKEN, employee_events=True))
+        target = "/employee?id=1"
+        self.assertEqual(self.request(endpoint, "PUT", target, body={"name": "Ana"})[0], 201)
+        self.assertEqual(self.request(endpoint, "PUT", target, body={"name": "Mara"})[0], 200)
+        self.assertEqual(self.request(endpoint, "POST", target, body={"team": "Ops"},
+                                      headers={"X-Correlation-ID": "employee-edit"})[0], 200)
+        self.assertEqual(self.request(endpoint, "POST", target, body={"team": "Ops"})[0], 200)
+        store = WarehouseStore(self.db)
+        initial = store.next_event()
+        broker = Broker(storage_path=self.db.with_name("broker.sqlite3"))
+        self.addCleanup(broker.close)
+        server = SocketBrokerServer(broker)
+        sender = SocketSender(server.address)
+
+        class OfflineSender:
+            def publish(self, message):
+                raise ConnectionRefusedError
+
+        self.assertFalse(publish_next(store, OfflineSender()))
+        self.assertEqual(WarehouseStore(self.db).next_event(), initial)
+
+        received = Queue()
+
+        class Subscriber:
+            name = "employee-test"
+
+            def handle(self, message):
+                received.put(message)
+
+        server.start()
+        self.addCleanup(server.stop)
+        receiver = SocketReceiver(server.address, EMPLOYEE_CHANGED, Subscriber())
+        self.addCleanup(receiver.stop)
+        receiver.start()
+        for _ in range(3):
+            self.assertTrue(publish_next(store, sender))
+        self.assertFalse(publish_next(store, sender))
+        self.assertTrue(broker.wait_idle())
+        events = [received.get(timeout=1) for _ in range(3)]
+        self.assertEqual(events[0].id, initial[1].id)
+        self.assertEqual([event.payload["operation"] for event in events], ["created", "replaced", "updated"])
+        self.assertEqual(events[-1].correlation_id, "employee-edit")
+        self.assertEqual(events[-1].payload,
+                         {"operation": "updated", "employee": {"id": 1, "name": "Mara", "team": "Ops"}, "revision": 1})
+
+    def test_outbox_failure_rolls_back_employee_and_revision(self):
+        endpoint = self.warehouse(employee_events=True)
+        target = "/employee?id=1"
+        self.assertEqual(self.request(endpoint, "PUT", target, body={"name": "Ana"})[0], 201)
+        store = WarehouseStore(self.db)
+        with store.connection() as db:
+            db.execute("""CREATE TRIGGER outbox_fault BEFORE INSERT ON employee_outbox
+                          BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END""")
+        self.assertEqual(self.request(endpoint, "POST", target, body={"name": "Mara"})[0], 503)
+        self.assertEqual(store.get(1), {"id": 1, "name": "Ana"})
+        self.assertEqual(store.changes(0, 10, None, None)["changes"], [])
 
 
 if __name__ == "__main__":
