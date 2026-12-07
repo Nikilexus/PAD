@@ -15,7 +15,8 @@ Use at-least-once delivery.
 Publisher acceptance is returned after committing deliveries to SQLite. Background jobs deliver
 to receivers and remove a delivery only after its ACK. Processing failures are retried with capped
 exponential backoff; after `max_attempts`, the delivery moves to the persistent DLQ. Disconnected
-receivers are unsubscribed and their unacknowledged deliveries stay queued for reconnection.
+receivers are unsubscribed and their unacknowledged deliveries stay queued for reconnection until
+the offline TTL expires and moves them to the DLQ.
 On restart, in-flight deliveries are requeued and receivers resubscribe with their stable names.
 
 ## Consequences

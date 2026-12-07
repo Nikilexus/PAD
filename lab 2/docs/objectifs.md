@@ -29,11 +29,12 @@ Source de reference: `Agent mesagerie.pdf`.
 | Utilizarea unui RPC in loc de socket-uri directe | `MessageBroker.Publish`, `Subscribe` and `Unsubscribe`, and the `MessageReceiver.Deliver` callback in `src/integration_service/grpc_service.py` |
 | Reprezentarea datelor | Binary Protocol Buffers on both RPC hops, defined in `contracts/order_rpc.proto` |
 | Validarea datelor | Order metadata, the order payload and subscription fields are validated at the RPC boundaries. Invalid requests return `INVALID_ARGUMENT`. |
-| Structura si canalele de comunicatie | An individual callback per matching subscriber. The number of logical channels varies with the topic subscriptions. Publisher and receiver communicate through the broker. |
-| Procesare concurenta | The gRPC thread pool handles concurrent requests. Broker workers deliver to different receivers concurrently and maintain FIFO order per live receiver. |
-| Stocare tranzitorie si persistenta | The synchronized broker uses SQLite in memory for transient runs or a file for durable recovery. Acceptance is returned after the queue commit. |
+| Structura si canalele de comunicatie | Each receiver advertises its callback address. The broker reuses a channel per registered receiver. |
+| Procesare concurenta | The gRPC thread pool handles concurrent requests. Broker workers deliver to different consumer groups concurrently and preserve FIFO order per consumer name. |
+| Stocare tranzitorie si persistenta | SQLite stores pending deliveries and accepted IDs in memory for transient runs or on disk for recovery. Running receivers periodically restore their in-memory registrations. |
 | Rutare Publisher / Subscriber | The demo uses five publishers, ten subscribers and four topics. A subscriber can receive multiple topics, and a topic can have multiple subscribers. |
-| Politici de livrare si erori | Receiver ACK completes delivery. NACK triggers backoff and eventually DLQ. A failed callback or timeout detaches the receiver and keeps its pending messages for reconnection. |
+| Load balancing | Registrations with the same name and topic share one delivery per event in round-robin order. |
+| Politici de livrare si erori | NACK and ACK deadline expiry trigger retry with backoff and eventually DLQ. `UNAVAILABLE` removes a callback registration. Pending work for an offline group expires into the DLQ. |
 
 ## Verificare
 

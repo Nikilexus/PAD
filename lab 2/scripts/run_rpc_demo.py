@@ -9,7 +9,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.api.main import order_publishers, order_subscriptions
 from src.integration_service.broker import Broker
-from src.integration_service.grpc_service import GrpcBrokerServer, GrpcReceiver, GrpcSender
+from src.integration_service.grpc_service import DEFAULT_ACK_TIMEOUT, GrpcBrokerServer, GrpcReceiver, GrpcSender
 
 
 def main() -> None:
@@ -22,12 +22,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Part 2 gRPC and Protocol Buffers demo.")
     parser.add_argument("--store", default="data/grpc-demo.sqlite3", help="SQLite path or :memory:")
     parser.add_argument("--receiver", action="append", choices=[c.name for c in topics_by_consumer])
+    parser.add_argument("--ack-timeout", type=float, default=DEFAULT_ACK_TIMEOUT,
+                        help="gRPC callback deadline in seconds (default %(default)s)")
     args = parser.parse_args()
 
     with ExitStack() as cleanup:
         broker = Broker(max_attempts=3, storage_path=args.store)
         cleanup.callback(broker.close)
-        server = GrpcBrokerServer(broker)
+        server = GrpcBrokerServer(broker, ack_timeout=args.ack_timeout)
         server.start()
         cleanup.callback(server.stop)
 

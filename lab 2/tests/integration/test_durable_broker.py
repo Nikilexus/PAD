@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import subprocess
 import sys
@@ -8,9 +9,11 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from src.integration_service.broker import Broker
 from src.integration_service.message import Message
+from src.integration_service.protocol import message_to_dict
 
 
 def new_message(index: int = 1) -> Message:
@@ -27,6 +30,36 @@ class RecordingConsumer:
 
 
 class DurableBrokerTest(unittest.TestCase):
+    def test_legacy_store_deduplicates_messages_already_in_the_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broker.sqlite3"
+            message = new_message()
+            encoded = {**message_to_dict(message), "attempts": 1, "delivery_sequence": 4}
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executescript("""
+                    CREATE TABLE metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                    INSERT INTO metadata VALUES ('sequence', 4);
+                    CREATE TABLE deliveries (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        message TEXT NOT NULL, event_type TEXT NOT NULL, consumer TEXT,
+                        state TEXT NOT NULL DEFAULT 'queued',
+                        available_at REAL NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT ''
+                    );
+                """)
+                db.execute("INSERT INTO deliveries (message, event_type, consumer) VALUES (?, ?, ?)",
+                           (json.dumps(encoded), "order.created", "receiver"))
+
+            with closing(Broker(storage_path=path)) as broker:
+                accepted = broker.publish(message)
+                self.assertEqual((accepted.attempts, accepted.delivery_sequence), (0, 4))
+                self.assertEqual(broker.pending_count, 1)
+                receiver = RecordingConsumer()
+                broker.subscribe("order.created", receiver)
+                broker.dispatch_all()
+                self.assertEqual([item.id for item in receiver.messages], [message.id])
+                self.assertEqual(receiver.messages[0].attempts, 2)
+                self.assertEqual(broker.publish(new_message(2)).delivery_sequence, 5)
+
     def test_restart_restores_only_unacknowledged_fanout_and_sequence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "broker.sqlite3"
@@ -115,10 +148,36 @@ broker.dispatch_all()
             try:
                 receiver = RecordingConsumer()
                 broker.subscribe("order.created", receiver)
+                later = RecordingConsumer("later")
+                broker.subscribe("order.created", later)
                 broker.dispatch_all()
                 self.assertEqual(receiver.messages[0].id, published.id)
+                self.assertEqual(later.messages, [])
             finally:
                 broker.close()
+
+    def test_offline_deliveries_expire_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broker.sqlite3"
+            offline, healthy = RecordingConsumer("offline"), RecordingConsumer("healthy")
+            with patch("src.integration_service.broker.time.time", return_value=100):
+                with closing(Broker(storage_path=path, offline_ttl=10)) as broker:
+                    broker.subscribe("order.created", offline)
+                    broker.subscribe("order.created", healthy)
+                    message = broker.publish(new_message())
+                    broker.unsubscribe("order.created", offline)
+                    broker.dispatch_all()
+                    self.assertEqual([item.id for item in healthy.messages], [message.id])
+                    self.assertEqual(broker.pending_count, 1)
+
+            with patch("src.integration_service.broker.time.time", return_value=111):
+                with closing(Broker(storage_path=path, offline_ttl=10)) as restored:
+                    restored.subscribe("order.created", offline)
+                    restored.dispatch_all()
+                    expired, name, reason = restored.dlq[0]
+                    self.assertEqual((expired.id, name, reason), (message.id, "offline", "consumer offline TTL expired"))
+                    self.assertEqual(offline.messages, [])
+                    self.assertEqual(restored.pending_count, 0)
 
     def test_retry_delay_and_attempt_survive_restart(self) -> None:
         class Failing(RecordingConsumer):

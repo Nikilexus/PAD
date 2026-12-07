@@ -4,7 +4,9 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from math import isfinite
 from pathlib import Path
 from typing import Protocol
 
@@ -37,14 +39,18 @@ class Broker:
     def __init__(
         self, max_attempts: int = 3, storage_path: str | Path = "data/broker.sqlite3",
         retry_backoff: float = 0.1, max_backoff: float = 5.0,
+        offline_ttl: float = 3600.0,
     ) -> None:
         if max_attempts < 1 or retry_backoff < 0 or max_backoff < retry_backoff:
             raise ValueError("invalid retry configuration")
+        if not isfinite(offline_ttl) or offline_ttl <= 0:
+            raise ValueError("offline delivery TTL must be positive")
         self.max_attempts = max_attempts
         self.retry_backoff = retry_backoff
         self.max_backoff = max_backoff
         self._condition = threading.Condition(threading.RLock())
-        self._subscribers: dict[str, dict[str, Consumer]] = {}
+        self.offline_ttl = offline_ttl
+        self._subscribers: dict[str, dict[str, dict[str | None, Consumer]]] = {}
         self._logs: list[LogEntry] = []
         self._active: set[str] = set()
         self._workers: list[threading.Thread] = []
@@ -65,7 +71,32 @@ class Broker:
         """)
         # A process may have died after sending but before recording the ACK.
         with self._db:
+            self._db.execute("BEGIN")
+            self._migrate_store()
             self._db.execute("UPDATE deliveries SET state = 'queued' WHERE state = 'inflight'")
+            self._db.execute(
+                "UPDATE deliveries SET offline_since = ? WHERE state = 'queued' "
+                "AND consumer IS NOT NULL AND offline_since IS NULL", (time.time(),),
+            )
+
+    def _migrate_store(self) -> None:
+        columns = {column[1] for column in self._db.execute("PRAGMA table_info(deliveries)")}
+        if "offline_since" not in columns:
+            self._db.execute("ALTER TABLE deliveries ADD COLUMN offline_since REAL")
+        self._db.execute("CREATE INDEX IF NOT EXISTS deliveries_head ON deliveries(consumer, event_type, id) "
+                         "WHERE state = 'queued'")
+        self._db.execute("CREATE INDEX IF NOT EXISTS deliveries_offline ON deliveries(offline_since) "
+                         "WHERE state = 'queued' AND offline_since IS NOT NULL")
+        self._db.execute("CREATE INDEX IF NOT EXISTS deliveries_unassigned ON deliveries(event_type) "
+                         "WHERE consumer IS NULL")
+        if self._db.execute("SELECT 1 FROM sqlite_master WHERE name = 'accepted_messages'").fetchone():
+            return
+        self._db.execute("CREATE TABLE accepted_messages (id TEXT PRIMARY KEY, message TEXT NOT NULL)")
+        # Older stores only retain messages that still have delivery or DLQ rows.
+        for (encoded,) in self._db.execute("SELECT message FROM deliveries ORDER BY id"):
+            message = message_from_dict(json.loads(encoded)).with_attempt(0)
+            self._db.execute("INSERT OR IGNORE INTO accepted_messages VALUES (?, ?)",
+                             (message.id, json.dumps(message_to_dict(message))))
 
     @property
     def dlq(self) -> list[tuple[Message, str, str]]:
@@ -83,37 +114,66 @@ class Broker:
         with self._condition:
             return list(self._logs)
 
-    def subscribe(self, event_type: str, consumer: Consumer) -> None:
+    def subscribe(self, event_type: str, consumer: Consumer, *, member_id: str | None = None) -> None:
         with self._condition:
-            self._subscribers.setdefault(event_type, {})[consumer.name] = consumer
-            # A topic published with no subscribers is retained for its first subscriber.
-            with self._db:
-                self._db.execute(
-                    "UPDATE deliveries SET consumer = ? WHERE event_type = ? AND consumer IS NULL",
-                    (consumer.name, event_type),
-                )
+            members = self._subscribers.setdefault(event_type, {}).setdefault(consumer.name, {})
+            if not members:
+                self._expire_offline_work()
+                # Assign the unclaimed backlog and resume this group's pending deliveries.
+                with self._db:
+                    self._db.execute(
+                        "UPDATE deliveries SET consumer = ? WHERE event_type = ? AND consumer IS NULL",
+                        (consumer.name, event_type),
+                    )
+                    self._db.execute(
+                        "UPDATE deliveries SET offline_since = NULL WHERE event_type = ? AND consumer = ? "
+                        "AND state IN ('queued', 'inflight') AND offline_since IS NOT NULL",
+                        (event_type, consumer.name),
+                    )
+            if members.get(member_id) is consumer:
+                return
+            members[member_id] = consumer
             self._condition.notify_all()
 
     def unsubscribe(self, event_type: str, consumer: Consumer) -> None:
-        with self._condition:
-            subscribers = self._subscribers.get(event_type, {})
-            # An old connection must not remove a newer connection with the same name.
-            if subscribers.get(consumer.name) is consumer:
-                del subscribers[consumer.name]
-            self._condition.notify_all()
+        with self._condition, self._db:
+            self._unsubscribe(event_type, consumer)
+
+    def _unsubscribe(self, event_type: str, consumer: Consumer) -> None:
+        groups = self._subscribers.get(event_type, {})
+        members = groups.get(consumer.name, {})
+        for member_id, member in members.items():
+            if member is consumer:
+                break
+        else:
+            return
+        if len(members) == 1:
+            self._db.execute(
+                "UPDATE deliveries SET offline_since = ? WHERE event_type = ? AND consumer = ? "
+                "AND state IN ('queued', 'inflight')", (time.time(), event_type, consumer.name),
+            )
+            del groups[consumer.name]
+        del members[member_id]
+        self._condition.notify_all()
 
     def subscribers_for(self, event_type: str) -> list[Consumer]:
         with self._condition:
-            return list(self._subscribers.get(event_type, {}).values())
+            return [member for group in self._subscribers.get(event_type, {}).values() for member in group.values()]
 
     def publish(self, message: Message) -> Message:
         with self._condition:
             with self._db:
+                accepted = self._db.execute(
+                    "SELECT message FROM accepted_messages WHERE id = ?", (message.id,),
+                ).fetchone()
+                if accepted is not None:
+                    return message_from_dict(json.loads(accepted[0]))
                 self._db.execute("UPDATE metadata SET value = value + 1 WHERE key = 'sequence'")
                 sequence = self._db.execute("SELECT value FROM metadata WHERE key = 'sequence'").fetchone()[0]
                 # Serialize now so callers cannot mutate a queued payload after acceptance.
                 published = replace(message, attempts=0, delivery_sequence=sequence)
                 encoded = json.dumps(message_to_dict(published))
+                self._db.execute("INSERT INTO accepted_messages VALUES (?, ?)", (message.id, encoded))
                 names = list(self._subscribers.get(message.type, {})) or [None]
                 self._db.executemany(
                     "INSERT INTO deliveries (message, event_type, consumer) VALUES (?, ?, ?)",
@@ -179,32 +239,59 @@ class Broker:
             self._deliver(*job)
 
     def _has_live_work(self) -> bool:
-        return any(name in self._subscribers.get(topic, {}) for topic, name in
-                   self._db.execute("SELECT event_type, consumer FROM deliveries WHERE state = 'queued'"))
+        return next(self._live_heads(), None) is not None
+
+    def _live_heads(self) -> Iterator[tuple[int, float, str, str]]:
+        for topic, groups in self._subscribers.items():
+            for name in groups:
+                row = self._db.execute(
+                    "SELECT id, available_at FROM deliveries WHERE state = 'queued' "
+                    "AND consumer = ? AND event_type = ? ORDER BY id LIMIT 1", (name, topic),
+                ).fetchone()
+                if row is not None:
+                    yield row[0], row[1], topic, name
+
+    def _expire_offline_work(self) -> None:
+        cutoff = time.time() - self.offline_ttl
+        expired = self._db.execute(
+            "SELECT message, consumer FROM deliveries WHERE state = 'queued' AND offline_since <= ?",
+            (cutoff,),
+        ).fetchall()
+        if not expired:
+            return
+        with self._db:
+            self._db.execute(
+                "UPDATE deliveries SET state = 'dlq', reason = 'consumer offline TTL expired' "
+                "WHERE state = 'queued' AND offline_since <= ?", (cutoff,),
+            )
+        for encoded, name in expired:
+            self._logs.append(self._log("DLQ", message_from_dict(json.loads(encoded)), name))
 
     def _claim(self) -> tuple[int, Message, Consumer] | None:
-        seen = set(self._active)
-        rows = self._db.execute(
-            "SELECT id, message, event_type, consumer, available_at FROM deliveries WHERE state = 'queued' ORDER BY id"
-        ).fetchall()
-        for job_id, encoded, topic, name, available_at in rows:
-            if name is None or name in seen:
-                continue
-            consumer = self._subscribers.get(topic, {}).get(name)
-            if consumer is None:
-                continue
-            seen.add(name)  # Preserve FIFO among live subscriptions, including retry backoff.
-            if available_at > time.time():
-                continue
-            previous = message_from_dict(json.loads(encoded))
-            message = previous.with_attempt(previous.attempts + 1)
-            with self._db:
-                self._db.execute("UPDATE deliveries SET state = 'inflight', message = ? WHERE id = ?",
-                                 (json.dumps(message_to_dict(message)), job_id))
-            self._active.add(name)
-            self._logs.append(self._log("DELIVER", message, name))
-            return job_id, message, consumer
-        return None
+        self._expire_offline_work()
+        heads = {}
+        for head in self._live_heads():
+            job_id, _, _, name = head
+            if name not in self._active and (name not in heads or job_id < heads[name][0]):
+                heads[name] = head
+        now = time.time()
+        ready = min((head for head in heads.values() if head[1] <= now), default=None)
+        if ready is None:
+            return None
+        job_id, _, topic, name = ready
+        encoded = self._db.execute("SELECT message FROM deliveries WHERE id = ?", (job_id,)).fetchone()[0]
+        previous = message_from_dict(json.loads(encoded))
+        message = previous.with_attempt(previous.attempts + 1)
+        with self._db:
+            self._db.execute("UPDATE deliveries SET state = 'inflight', message = ? WHERE id = ?",
+                             (json.dumps(message_to_dict(message)), job_id))
+        members = self._subscribers[topic][name]
+        member_id = next(iter(members))
+        consumer = members.pop(member_id)
+        members[member_id] = consumer
+        self._active.add(name)
+        self._logs.append(self._log("DELIVER", message, name))
+        return job_id, message, consumer
 
     def _work(self) -> None:
         while True:
@@ -230,7 +317,7 @@ class Broker:
                         self._db.execute("DELETE FROM deliveries WHERE id = ?", (job_id,))
                         self._logs.append(self._log("ACK", message, consumer.name))
                     elif isinstance(failure, ConsumerDisconnectedError):
-                        self.unsubscribe(message.type, consumer)
+                        self._unsubscribe(message.type, consumer)
                         self._db.execute("UPDATE deliveries SET state = 'queued' WHERE id = ?", (job_id,))
                         self._logs.append(self._log("DISCONNECT", message, consumer.name))
                     else:
